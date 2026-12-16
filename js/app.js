@@ -1206,8 +1206,8 @@ window.App = (() => {
     const apiKey = (localStorage.getItem('tomtom_api_key') || '').trim();
     if (enabled && apiKey) {
       trafficOverlayLayer = L.tileLayer(
-        `https://api.tomtom.com/traffic/map/4/tile/flow/relative0/{z}/{x}/{y}.png?key=${encodeURIComponent(apiKey)}`,
-        { opacity: 0.8, maxZoom: 19 }
+        `https://api.tomtom.com/maps/orbis/traffic/tile/flow/{z}/{x}/{y}.png?apiVersion=1&key=${encodeURIComponent(apiKey)}&style=light`,
+        { opacity: 0.85, maxZoom: 19 }
       ).addTo(map);
       trafficLayerOn = true;
     } else {
