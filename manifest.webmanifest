@@ -1,0 +1,10 @@
+{
+  "name": "自分専用 自動車ナビ",
+  "short_name": "自作ナビ",
+  "description": "幹線道路優先・自動車専用Webナビゲーション（iPhone 13 mini特化）",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#111827",
+  "theme_color": "#111827"
+}

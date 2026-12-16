@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="自作ナビ" />
+  <meta name="theme-color" content="#111827" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <title>自分専用 自動車ナビ（iPhone 13 mini専用）</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+<div id="app" class="mode-screen-1">
+
+  <!-- =========================================================
+       画面①：地点・ルート設定画面（1画面収容・スクロールなし）
+       ========================================================= -->
+  <section id="screen-1">
+    <!-- 上部：[復元] [メモリ1] [メモリ2] [メモリ3] -->
+    <div class="memory-bar">
+      <button class="mem-slot-btn" type="button" onclick="App.restoreLastRoute()">
+        <span>復元</span>
+        <span class="sub">前回ルート</span>
+      </button>
+      <button class="mem-slot-btn" type="button" id="s1-mem-1" onclick="App.handleMemorySlotTap(1)">
+        <span>メモリ1</span>
+        <span class="sub" id="s1-mem-sub-1">空き</span>
+      </button>
+      <button class="mem-slot-btn" type="button" id="s1-mem-2" onclick="App.handleMemorySlotTap(2)">
+        <span>メモリ2</span>
+        <span class="sub" id="s1-mem-sub-2">空き</span>
+      </button>
+      <button class="mem-slot-btn" type="button" id="s1-mem-3" onclick="App.handleMemorySlotTap(3)">
+        <span>メモリ3</span>
+        <span class="sub" id="s1-mem-sub-3">空き</span>
+      </button>
+    </div>
+
+    <!-- 中央：出発地 / 経由地 / 目的地 / 追加ボタン -->
+    <div class="s1-scroll-area">
+      <!-- 出発地 -->
+      <div class="field-card">
+        <div class="field-label-row">
+          <span><span class="dot-badge" style="background:#111827;">出</span>出発地</span>
+          <div class="mini-btn-group">
+            <button class="mini-action-btn compact" type="button" onclick="App.setCurrentLocationAsStart()">📍 現在地</button>
+            <button class="mini-action-btn compact" type="button" onclick="App.pickPointOnMap('start')">🗺️ 地図指定</button>
+          </div>
+        </div>
+        <div class="input-row">
+          <input id="input-start-name" class="text-input" type="text" placeholder="地名・住所・施設名を入力" />
+        </div>
+      </div>
+
+      <!-- 動的追加される経由地リスト -->
+      <div id="s1-waypoints-container" class="waypoints-stack"></div>
+
+      <!-- 目的地 -->
+      <div class="field-card">
+        <div class="field-label-row">
+          <span><span class="dot-badge" style="background:#dc2626;">目</span>目的地</span>
+          <button class="mini-action-btn compact" type="button" onclick="App.pickPointOnMap('dest')">🗺️ 地図指定</button>
+        </div>
+        <div class="input-row">
+          <input id="input-dest-name" class="text-input" type="text" placeholder="目的地（住所・施設名）を入力" />
+        </div>
+      </div>
+
+      <!-- 経由地を追加 / 経由ルートを追加（横並び2カラム） -->
+      <div class="add-grid-2col">
+        <div class="add-row-card compact-card" onclick="App.addWaypointFromScreen1()">
+          <div class="add-row-title">経由地を追加</div>
+          <button class="plus-circle-btn" type="button" onclick="event.stopPropagation(); App.addWaypointFromScreen1()">＋</button>
+        </div>
+        <div class="add-row-card compact-card" onclick="App.openDrawModeModal('screen1')">
+          <div class="add-row-title">経由ルートを追加</div>
+          <button class="plus-circle-btn orange" type="button" onclick="event.stopPropagation(); App.openDrawModeModal('screen1')">＋</button>
+        </div>
+      </div>
+
+      <!-- ルーティング・地図設定 -->
+      <div class="field-card option-card">
+        <label class="toggle-row">
+          <span>🛣️ 高速道路・自動車専用道を使う</span>
+          <input id="chk-use-highways" type="checkbox" onchange="App.onOptionChanged()" />
+        </label>
+        <div class="option-sub-row">
+          <span>🛰️ TomTom渋滞レイヤー用APIキー</span>
+          <button class="mini-action-btn compact" type="button" onclick="App.openTomTomModal()">キー設定・削除</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 下部：[リセット] ＋ [ルート確認へ] -->
+    <div class="s1-bottom-actions">
+      <button id="btn-s1-reset" class="btn-reset-left" type="button" onclick="App.resetAllInputs()">
+        リセット
+      </button>
+      <button id="btn-s1-confirm" class="btn-primary-large btn-confirm-right" type="button" onclick="App.confirmAndGoToScreen2()">
+        ルート確認へ →
+      </button>
+    </div>
+  </section>
+
+  <!-- =========================================================
+       画面②・③・④ 共通マップステージ
+       ========================================================= -->
+  <section id="map-stage">
+    <!-- ヘディングアップ回転に対応するためマップをラッパー内に配置 -->
+    <div id="map-rotate-wrap">
+      <div id="map"></div>
+    </div>
+
+    <div id="yellow-approach-backdrop"></div>
+    <div id="red-emergency-backdrop"></div>
+    <canvas id="draw-canvas"></canvas>
+
+    <!-- 手書きモード／地図指定モード中の上部バナー -->
+    <div id="draw-banner">
+      <span id="draw-mode-text">指で経由ルートをなぞって離す</span>
+      <button class="mini-action-btn compact" type="button" onclick="App.cancelInteractiveMode()">中止</button>
+    </div>
+
+    <!-- ルート計算中インジケーター -->
+    <div id="routing-spinner" class="routing-pill" style="display:none;">
+      ⏳ 幹線道路ルートを計算中...
+    </div>
+
+    <!-- 画面② 左上：[← 地点設定] [＋ 経由地] [＋ 経由ルート] -->
+    <div id="s2-top-left-tools">
+      <button class="tl-btn" type="button" onclick="App.goToScreen(1)">← 地点設定</button>
+      <button class="tl-btn" type="button" id="btn-s2-add-wp" onclick="App.toggleMapWaypointClick()">＋ 経由地</button>
+      <button class="tl-btn orange-outline" type="button" onclick="App.openDrawModeModal('screen2')">＋ 経由ルート</button>
+    </div>
+
+    <!-- 画面②・③ 右上：[交通状況] [TomTom] [JARTIC]（画面④では自動非表示） -->
+    <div id="top-right-tools">
+      <button id="btn-traffic-gmap" class="tr-btn" type="button" onclick="App.openGoogleMapsTraffic()">
+        🚦<span class="tr-label">交通状況</span>
+      </button>
+      <button id="btn-tomtom-toggle" class="tr-btn" type="button" onclick="App.handleTomTomButton()">
+        🛰️<span class="tr-label">TomTom</span>
+      </button>
+      <button class="tr-btn" type="button" onclick="App.openJartic()">
+        🚧<span class="tr-label">JARTIC</span>
+      </button>
+    </div>
+
+    <!-- 画面③ 左上：ヘディングアップ / 北上切替 ＆ 速度/GPS状態 -->
+    <div id="s3-top-left-status">
+      <button id="btn-heading-mode" class="tl-btn compact" type="button" onclick="Nav.toggleHeadingMode()">🧭 進行方向上</button>
+      <div id="gps-badge" class="gps-status-pill">GPS待機中</div>
+    </div>
+
+    <!-- 画面③ 左下：[＋ 経由地] [＋ 経由ルート]（画面④では自動非表示） -->
+    <div id="s3-bottom-left-tools">
+      <button class="tl-btn" type="button" onclick="App.quickAddWaypointInNav()">＋ 経由地</button>
+      <button class="tl-btn orange-outline" type="button" onclick="App.openDrawModeModal('screen3')">＋ 経由ルート</button>
+    </div>
+
+    <!-- 解禁エリア円 個別スライダーポップアップ（画面②用・コンパクト横並び） -->
+    <div id="radius-popup">
+      <div class="radius-popup-head">
+        <span id="radius-popup-title" class="radius-title-text">解禁エリア調整</span>
+        <div class="radius-head-meta">
+          <strong id="radius-val-label" class="radius-val-chip">1.0 km</strong>
+          <span id="radius-popup-status" class="status-pill ok">主要道接続OK</span>
+        </div>
+      </div>
+      <div class="radius-control-row">
+        <input id="radius-slider" type="range" min="200" max="5000" step="100" value="1000" oninput="App.onRadiusSliderChange(this.value)" />
+        <button id="btn-remove-wp-popup" class="mini-action-btn compact danger" type="button" style="display:none;" onclick="App.removeSelectedWaypointFromPopup()">削除</button>
+        <button class="mini-action-btn compact dark" type="button" onclick="App.closeRadiusPopup()">完了</button>
+      </div>
+    </div>
+
+    <!-- 画面② 下部ドック：距離 / 時間 ＋ [ナビ開始] -->
+    <div id="s2-bottom-dock">
+      <div class="s2-summary-row">
+        <div>
+          <div class="s2-status-line" id="s2-status-text">✅ すべての解禁エリアが主要道と接続済み</div>
+          <div class="s2-metrics-line" id="s2-route-metrics">距離 -- km ／ 約 --分</div>
+          <div class="s2-engine-line" id="s2-engine-badge">探索エンジン: 待機中</div>
+        </div>
+        <span class="s2-hint-text">円タップ:半径調整<br>手書き線長押し:削除</span>
+      </div>
+      <button id="btn-start-nav" class="btn-start-nav" type="button" onclick="App.startNavigation()">
+        ナビ開始
+      </button>
+    </div>
+
+    <!-- 画面③・④ 共通下部エリア -->
+    <div id="nav-bottom-dock">
+      <!-- 室内テスト用バー（開閉式） -->
+      <div id="test-sim-container" class="test-sim-panel">
+        <div class="test-sim-strip">
+          <button class="test-sim-btn white" type="button" onclick="Nav.setManualPhase('normal')">通常(白黒)</button>
+          <button class="test-sim-btn yellow" type="button" onclick="Nav.setManualPhase('yellow')">接近(黄+音)</button>
+          <button class="test-sim-btn red" type="button" onclick="Nav.setManualPhase('red')">逸脱(赤+音)</button>
+          <button id="btn-sim-drive" class="test-sim-btn blue" type="button" onclick="Nav.toggleSimDrive()">▶ 走行デモ</button>
+        </div>
+      </div>
+
+      <!-- 画面③：特大の案内枠 -->
+      <div id="s3-turn-box">
+        <div class="turn-left">
+          <div class="turn-big-text" id="s3-turn-main">案内準備中</div>
+          <div class="turn-sub-text" id="s3-turn-sub">主要道路優先ルート</div>
+        </div>
+        <div class="turn-right">
+          <div class="turn-remain-label">残り</div>
+          <div class="turn-remain-val" id="s3-remain">--km</div>
+        </div>
+      </div>
+
+      <!-- 画面④：緊急復帰ボタン枠（画面③の案内枠と完全同位置・同サイズ） -->
+      <div id="s4-recover-box">
+        <button class="btn-gmap-huge" type="button" onclick="Nav.launchGoogleMapsRecovery()">
+          Googleマップ
+          <span>元のルート上の主要道へ復帰</span>
+        </button>
+        <button class="btn-free-reroute" type="button" onclick="Nav.triggerFreeModeReroute()">
+          解禁
+          <span>自作リルート</span>
+        </button>
+      </div>
+
+      <!-- 最下部：[消音] [テスト開閉] [終了] -->
+      <div class="s34-footer-row">
+        <button id="btn-mute" class="btn-mute-mini" type="button" onclick="Nav.toggleMute()">🔔 音ON</button>
+        <button id="btn-toggle-sim" class="btn-mute-mini" type="button" onclick="App.toggleTestSimBar()">🧪</button>
+        <button class="btn-end-nav" type="button" onclick="App.stopNavigation()">終了</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- 手書きモード選択モーダル（主要道路モード ／ 解禁モード） -->
+<div id="draw-mode-modal" class="modal-backdrop">
+  <div class="modal-card">
+    <h3>経由ルート追加（手書きモード選択）</h3>
+    <p class="modal-desc">
+      地図画面へ切り替わり、指でなぞったラインを指定種別の道路へ厳密に吸着させます。
+    </p>
+    <div class="modal-btn-stack">
+      <button class="btn-primary-large modal-btn orange" type="button" onclick="App.confirmStartDraw('major')">
+        ✏️ 主要道路モード（国道・県道のみ）
+      </button>
+      <button class="btn-primary-large modal-btn green" type="button" onclick="App.confirmStartDraw('free')">
+        ✏️ 解禁モード（農道・生活道路も吸着可）
+      </button>
+      <button id="btn-clear-hand-routes" class="mini-action-btn danger full" type="button" onclick="App.clearAllHandRoutes()">
+        🗑️ 登録済みの経由ルートを一括削除
+      </button>
+      <button class="mini-action-btn full" type="button" onclick="App.closeDrawModeModal()">キャンセル</button>
+    </div>
+  </div>
+</div>
+
+<!-- メモリスロット操作モーダル（画面①用） -->
+<div id="memory-slot-modal" class="modal-backdrop">
+  <div class="modal-card">
+    <h3 id="mem-modal-title">メモリ1</h3>
+    <p class="modal-desc" id="mem-modal-desc">
+      現在のルート設定を保存するか、保存済みのルートを呼び出します。
+    </p>
+    <div class="modal-btn-stack">
+      <button class="btn-primary-large modal-btn blue" type="button" onclick="App.loadMemoryFromModal()">
+        📂 このメモリを呼び出す
+      </button>
+      <button class="btn-primary-large modal-btn dark" type="button" onclick="App.saveMemoryFromModal()">
+        💾 現在のルートを上書き保存
+      </button>
+      <button class="mini-action-btn full" type="button" onclick="App.closeMemoryModal()">閉じる</button>
+    </div>
+  </div>
+</div>
+
+<!-- TomTom APIキー設定モーダル -->
+<div id="tomtom-modal" class="modal-backdrop">
+  <div class="modal-card">
+    <h3>TomTom 交通状況レイヤー設定</h3>
+    <p class="modal-desc">
+      無料のTomTom APIキーを保存すると、白黒地図上にリアルタイム渋滞レイヤー（flow/relative0）をON/OFF表示できます。
+    </p>
+    <input id="tomtom-key-input" class="text-input full" type="text" placeholder="TomTom API Key を入力" />
+    <div class="modal-foot-split">
+      <button id="btn-delete-tomtom-key" class="mini-action-btn danger" type="button" onclick="App.deleteTomTomKey()">保存済みキーを削除</button>
+      <div class="modal-foot-right">
+        <button class="mini-action-btn" type="button" onclick="App.closeTomTomModal()">閉じる</button>
+        <button class="mini-action-btn dark" type="button" onclick="App.saveTomTomKey()">保存</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="./js/routing.js"></script>
+<script src="./js/nav.js"></script>
+<script src="./js/app.js"></script>
+</body>
+</html>
