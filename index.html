@@ -53,6 +53,7 @@
         <div class="input-row">
           <input id="input-start-name" class="text-input" type="text" placeholder="地名・住所・施設名を入力" />
         </div>
+        <div id="dropdown-start" class="search-dropdown" style="display:none;"></div>
       </div>
 
       <!-- 動的追加される経由地リスト -->
@@ -67,6 +68,7 @@
         <div class="input-row">
           <input id="input-dest-name" class="text-input" type="text" placeholder="目的地（住所・施設名）を入力" />
         </div>
+        <div id="dropdown-dest" class="search-dropdown" style="display:none;"></div>
       </div>
 
       <!-- 経由地を追加 / 経由ルートを追加（横並び2カラム） -->
@@ -121,7 +123,10 @@
     <!-- 手書きモード／地図指定モード中の上部バナー -->
     <div id="draw-banner">
       <span id="draw-mode-text">指で経由ルートをなぞって離す</span>
-      <button class="mini-action-btn compact" type="button" onclick="App.cancelInteractiveMode()">中止</button>
+      <div class="draw-banner-actions">
+        <button id="btn-rect-erase" class="mini-action-btn compact rect-erase-btn" type="button" style="display:none;" onclick="App.toggleRectEraseMode()">⬜ 範囲修正</button>
+        <button id="btn-draw-cancel" class="mini-action-btn compact" type="button" onclick="App.cancelInteractiveMode()">中止</button>
+      </div>
     </div>
 
     <!-- ルート計算中インジケーター -->
@@ -187,7 +192,7 @@
         </div>
         <span class="s2-hint-text">円タップ:半径調整<br>手書き線長押し:削除</span>
       </div>
-      <button id="btn-start-nav" class="btn-start-nav" type="button" onclick="App.startNavigation()">
+      <button id="btn-start-nav" class="btn-start-nav" type="button" onclick="App.handleScreen2PrimaryButton()">
         ナビ開始
       </button>
     </div>
@@ -250,9 +255,9 @@
         <span>🟠 主要道路（高速禁止）</span>
         <small class="modal-btn-sub">国道バイパス・一般国道優先（下道指定）</small>
       </button>
-      <button class="btn-primary-large modal-btn charcoal-halo" type="button" onclick="App.confirmStartDraw('major_hwy')">
-        <span>⚫ 主要道路（高速優先）</span>
-        <small class="modal-btn-sub">高速道路・IC周辺へ優先吸着（白フチ黒線）</small>
+      <button class="btn-primary-large modal-btn cyan-halo" type="button" onclick="App.confirmStartDraw('major_hwy')">
+        <span>🩵 主要道路（高速優先）</span>
+        <small class="modal-btn-sub">高速道路・IC周辺へ優先吸着（白フチ水色線）</small>
       </button>
       <button class="btn-primary-large modal-btn green" type="button" onclick="App.confirmStartDraw('unlock')">
         <span>🟢 解禁モード（細街路OK）</span>
