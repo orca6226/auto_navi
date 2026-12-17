@@ -6,7 +6,7 @@
   --border-color: #d1d5db;
   --route-auto: #2563eb;
   --route-hand-major: #f97316;
-  --route-hand-hwy: #111827;
+  --route-hand-hwy: #06b6d4;
   --route-hand-unlock: #16a34a;
   --circle-ok: #16a34a;
   --circle-ng: #dc2626;
@@ -175,6 +175,93 @@ body, html {
 .text-input.full {
   width: 100%;
   margin-bottom: 10px;
+}
+
+/* 画面① 検索候補プルダウン */
+.search-dropdown {
+  margin-top: 2px;
+  border: 1.5px solid #2563eb;
+  border-radius: 9px;
+  background: #ffffff;
+  overflow: hidden;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+}
+
+.search-dropdown-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 8px;
+  background: #eff6ff;
+  font-size: 11px;
+  font-weight: 800;
+  color: #1e40af;
+  border-bottom: 1px solid #dbeafe;
+}
+
+.search-dropdown-close {
+  border: none;
+  background: transparent;
+  color: #1e40af;
+  font-size: 13px;
+  font-weight: 900;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.search-dropdown-list {
+  max-height: 170px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.search-dropdown-item {
+  border: none;
+  border-bottom: 1px solid #f3f4f6;
+  background: #ffffff;
+  padding: 8px 10px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.search-dropdown-item:last-child {
+  border-bottom: none;
+}
+
+.search-dropdown-item:active {
+  background: #eff6ff;
+}
+
+.search-dropdown-title-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.search-dropdown-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: #111827;
+}
+
+.search-dropdown-dist {
+  font-size: 10px;
+  font-weight: 800;
+  color: #2563eb;
+  white-space: nowrap;
+}
+
+.search-dropdown-sub {
+  font-size: 10px;
+  color: #6b7280;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .mini-action-btn {
@@ -440,15 +527,34 @@ body, html {
   z-index: 600;
   background: rgba(17, 24, 39, 0.95);
   color: #fff;
-  padding: 10px 12px;
+  padding: 8px 10px;
   border-radius: 12px;
   font-size: 12px;
   font-weight: 700;
   display: none;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   box-shadow: 0 4px 14px rgba(0,0,0,0.3);
+}
+
+.draw-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.rect-erase-btn {
+  background: #ffffff;
+  color: #111827;
+  border-color: #d1d5db;
+}
+
+.rect-erase-btn.active {
+  background: #dc2626;
+  color: #ffffff;
+  border-color: #ffffff;
 }
 
 /* 左右の上部ボタン群（3段）と重ならない高さに配置 */
@@ -763,6 +869,11 @@ body, html {
   cursor: pointer;
 }
 
+.btn-start-nav.needs-calc {
+  background: #2563eb;
+  box-shadow: 0 3px 10px rgba(37, 99, 235, 0.35);
+}
+
 .btn-start-nav:disabled {
   background: #9ca3af;
   box-shadow: none;
@@ -1027,11 +1138,11 @@ body, html {
 }
 
 .modal-btn.orange { background: #f97316; color: #ffffff; }
-.modal-btn.charcoal-halo {
-  background: #111827;
+.modal-btn.cyan-halo {
+  background: #06b6d4;
   color: #ffffff;
   border: 2.5px solid #ffffff;
-  box-shadow: 0 0 0 2px #111827, 0 4px 10px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 0 0 2px #0891b2, 0 4px 10px rgba(6, 182, 212, 0.32);
 }
 .modal-btn.green { background: #16a34a; color: #ffffff; }
 .modal-btn.blue { background: #2563eb; color: #ffffff; }
