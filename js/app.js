@@ -63,8 +63,12 @@ window.App = (() => {
   let isDrawing = false;
   let rawPixelPoints = [];
 
-  // --- Leaflet 初期化 ---
+  // --- Leaflet 初期化（手書き線を自動ルートより常に前面へ固定する専用ペイン構成） ---
   const map = L.map('map', { zoomControl: false, tap: true }).setView(DEFAULT_CENTER, 12);
+  map.createPane('autoRoutePane');
+  map.getPane('autoRoutePane').style.zIndex = '410';
+  map.createPane('handRoutePane');
+  map.getPane('handRoutePane').style.zIndex = '430';
 
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
     attribution: '&copy; OpenStreetMap contributors',
@@ -77,6 +81,109 @@ window.App = (() => {
   const autoRouteLayerGroup = L.layerGroup().addTo(map);
   const handRouteLayerGroup = L.layerGroup().addTo(map);
   const carLayerGroup = L.layerGroup().addTo(map);
+
+  function normalizeMode(rawMode) {
+    return Routing.normalizeHandMode ? Routing.normalizeHandMode(rawMode) : (
+      rawMode === 'major_hwy' ? 'major_hwy' : (rawMode === 'unlock' || rawMode === 'free' ? 'unlock' : 'major_no_hwy')
+    );
+  }
+
+  function getHandModeLabel(mode) {
+    const m = normalizeMode(mode);
+    if (m === 'major_hwy') return '主要道路・高速優先';
+    if (m === 'unlock') return '解禁モード';
+    return '主要道路・高速禁止';
+  }
+
+  function cleanPolylineCoords(latlngs, minStepM = 1.5) {
+    if (!Array.isArray(latlngs)) return [];
+    const out = [];
+    for (const p of latlngs) {
+      if (!Array.isArray(p) || p.length < 2) continue;
+      const lat = Number(p[0]);
+      const lng = Number(p[1]);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      const pt = [Number(lat.toFixed(6)), Number(lng.toFixed(6))];
+      if (out.length === 0 || Routing.haversineMeters(out[out.length - 1][0], out[out.length - 1][1], pt[0], pt[1]) >= minStepM) {
+        out.push(pt);
+      }
+    }
+    if (latlngs.length >= 2 && out.length === 1) {
+      const last = latlngs[latlngs.length - 1];
+      const lat = Number(last[0]);
+      const lng = Number(last[1]);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        const endPt = [Number(lat.toFixed(6)), Number(lng.toFixed(6))];
+        if (Routing.haversineMeters(out[0][0], out[0][1], endPt[0], endPt[1]) > 0.2) {
+          out.push(endPt);
+        }
+      }
+    }
+    return out;
+  }
+
+  // 手書きルートオブジェクトの正規化（旧 mode:'major'/'free' 互換 ＆ 区間別 segments 構造の維持）
+  function rebuildHandRouteFlattened(hr) {
+    if (!hr) return null;
+    const rawSegs = Array.isArray(hr.segments) && hr.segments.length > 0
+      ? hr.segments
+      : (Array.isArray(hr.latlngs) && hr.latlngs.length >= 2
+          ? [{ id: (hr.id || 'hr') + '_s0', mode: hr.mode, latlngs: hr.latlngs }]
+          : []);
+
+    const cleanedSegs = [];
+    for (let i = 0; i < rawSegs.length; i++) {
+      const s = rawSegs[i];
+      if (!s) continue;
+      const mode = normalizeMode(s.mode);
+      const pts = cleanPolylineCoords(s.latlngs, 1.5);
+      if (pts.length < 2) continue;
+
+      // 隣接区間との端点座標を完全一致させて見た目の隙間をゼロにする
+      if (cleanedSegs.length > 0) {
+        const prevSeg = cleanedSegs[cleanedSegs.length - 1];
+        const prevEnd = prevSeg.latlngs[prevSeg.latlngs.length - 1];
+        if (Routing.haversineMeters(prevEnd[0], prevEnd[1], pts[0][0], pts[0][1]) <= 25) {
+          pts[0] = [prevEnd[0], prevEnd[1]];
+        }
+        // 同一モードが連続する場合は1つのセグメントへ綺麗に統合
+        if (prevSeg.mode === mode && Routing.haversineMeters(prevEnd[0], prevEnd[1], pts[0][0], pts[0][1]) <= 25) {
+          prevSeg.latlngs = cleanPolylineCoords([...prevSeg.latlngs, ...pts.slice(1)], 1.5);
+          continue;
+        }
+      }
+
+      cleanedSegs.push({
+        id: s.id || `seg_${Date.now()}_${i}`,
+        mode,
+        latlngs: pts
+      });
+    }
+
+    if (cleanedSegs.length === 0) return null;
+
+    const flat = [];
+    cleanedSegs.forEach((seg, idx) => {
+      if (idx === 0) flat.push(...seg.latlngs);
+      else flat.push(...seg.latlngs.slice(1));
+    });
+
+    hr.id = hr.id || ('hr_' + Date.now());
+    hr.segments = cleanedSegs;
+    hr.latlngs = flat;
+    hr.mode = cleanedSegs[0].mode;
+    return hr;
+  }
+
+  function normalizeAllHandRoutes() {
+    if (!Array.isArray(state.handRoutes)) {
+      state.handRoutes = [];
+      return;
+    }
+    state.handRoutes = state.handRoutes
+      .map(hr => rebuildHandRouteFlattened(hr))
+      .filter(Boolean);
+  }
 
   function escapeHtml(str) {
     return String(str || '')
@@ -435,6 +542,7 @@ window.App = (() => {
     state.dest = parsed.dest;
     if (!state.dest.resolvedName) state.dest.resolvedName = state.dest.name;
     state.handRoutes = Array.isArray(parsed.handRoutes) ? parsed.handRoutes : [];
+    normalizeAllHandRoutes();
     state.options = parsed.options || { useHighways: false };
   }
 
@@ -524,7 +632,12 @@ window.App = (() => {
   function redrawRoutePolylineOnly() {
     autoRouteLayerGroup.clearLayers();
     if (state.autoRouteLatLngs && state.autoRouteLatLngs.length >= 2) {
-      L.polyline(state.autoRouteLatLngs, { color: '#2563eb', weight: 6, opacity: 0.85 }).addTo(autoRouteLayerGroup);
+      L.polyline(state.autoRouteLatLngs, {
+        pane: 'autoRoutePane',
+        color: '#2563eb',
+        weight: 6,
+        opacity: 0.85
+      }).addTo(autoRouteLayerGroup);
     }
   }
 
@@ -580,28 +693,121 @@ window.App = (() => {
     });
   }
 
+  function removeHandSegment(hrId, segIdx) {
+    const hrIndex = state.handRoutes.findIndex(r => r.id === hrId);
+    if (hrIndex === -1) return;
+    const hr = state.handRoutes[hrIndex];
+    rebuildHandRouteFlattened(hr);
+
+    if (!hr.segments || hr.segments.length <= 1) {
+      state.handRoutes.splice(hrIndex, 1);
+    } else if (segIdx === 0) {
+      hr.segments = hr.segments.slice(1);
+      rebuildHandRouteFlattened(hr);
+    } else if (segIdx === hr.segments.length - 1) {
+      hr.segments = hr.segments.slice(0, -1);
+      rebuildHandRouteFlattened(hr);
+    } else {
+      // 3区間以上の連続チェーンの中間区間だけ削除された場合は前後を独立チェーンへ分割
+      const leftChain = rebuildHandRouteFlattened({
+        id: hr.id + '_a',
+        segments: hr.segments.slice(0, segIdx)
+      });
+      const rightChain = rebuildHandRouteFlattened({
+        id: hr.id + '_b',
+        segments: hr.segments.slice(segIdx + 1)
+      });
+      const replacements = [leftChain, rightChain].filter(Boolean);
+      state.handRoutes.splice(hrIndex, 1, ...replacements);
+    }
+
+    handRouteLayerGroup.clearLayers();
+    clearComputedRouteCache();
+    autoSaveLastRoute();
+    shouldFitBoundsNextRender = false;
+    renderAllMapElements();
+  }
+
   function drawHandRoutesOnly() {
     handRouteLayerGroup.clearLayers();
+    normalizeAllHandRoutes();
+
     state.handRoutes.forEach(hr => {
-      const color = hr.mode === 'major' ? '#f97316' : '#16a34a';
-      L.polyline(hr.latlngs, { color, weight: 8, opacity: 0.95, interactive: false }).addTo(handRouteLayerGroup);
-      const hitPoly = L.polyline(hr.latlngs, { color, weight: 28, opacity: 0.01 }).addTo(handRouteLayerGroup);
-      let pressTimer = null;
-      hitPoly.on('touchstart mousedown', (e) => {
-        L.DomEvent.stopPropagation(e);
-        pressTimer = setTimeout(() => {
-          if (confirm('この手書き経由ルート区間を削除しますか？')) {
-            state.handRoutes = state.handRoutes.filter(r => r.id !== hr.id);
-            handRouteLayerGroup.clearLayers();
-            clearComputedRouteCache();
-            autoSaveLastRoute();
-            shouldFitBoundsNextRender = false;
-            renderAllMapElements();
+      (hr.segments || []).forEach((seg, segIdx) => {
+        const mode = normalizeMode(seg.mode);
+
+        if (mode === 'major_hwy') {
+          // 高速優先：青の自動ルートやモノクロ地図の文字・線路と明確に区別できる白フチ付きチャコールブラック
+          L.polyline(seg.latlngs, {
+            pane: 'handRoutePane',
+            color: '#ffffff',
+            weight: 12,
+            opacity: 0.98,
+            lineCap: 'round',
+            lineJoin: 'round',
+            interactive: false
+          }).addTo(handRouteLayerGroup);
+          L.polyline(seg.latlngs, {
+            pane: 'handRoutePane',
+            color: '#111827',
+            weight: 7,
+            opacity: 1.0,
+            lineCap: 'round',
+            lineJoin: 'round',
+            interactive: false
+          }).addTo(handRouteLayerGroup);
+        } else {
+          const color = mode === 'major_no_hwy' ? '#f97316' : '#16a34a';
+          L.polyline(seg.latlngs, {
+            pane: 'handRoutePane',
+            color,
+            weight: 8,
+            opacity: 0.96,
+            lineCap: 'round',
+            lineJoin: 'round',
+            interactive: false
+          }).addTo(handRouteLayerGroup);
+        }
+
+        const hitColor = mode === 'major_hwy' ? '#111827' : (mode === 'major_no_hwy' ? '#f97316' : '#16a34a');
+        const hitPoly = L.polyline(seg.latlngs, {
+          pane: 'handRoutePane',
+          color: hitColor,
+          weight: 28,
+          opacity: 0.01
+        }).addTo(handRouteLayerGroup);
+
+        let pressTimer = null;
+        const promptDelete = () => {
+          const label = getHandModeLabel(mode);
+          if (confirm(`この手書き区間（${label}）を削除しますか？`)) {
+            removeHandSegment(hr.id, segIdx);
           }
-        }, 600);
-      });
-      hitPoly.on('touchend touchmove touchcancel mouseup mouseout', () => {
-        if (pressTimer) clearTimeout(pressTimer);
+        };
+
+        hitPoly.on('touchstart mousedown', (e) => {
+          L.DomEvent.stopPropagation(e);
+          if (pressTimer) clearTimeout(pressTimer);
+          pressTimer = setTimeout(() => {
+            pressTimer = null;
+            promptDelete();
+          }, 600);
+        });
+        hitPoly.on('touchend touchmove touchcancel mouseup mouseout', () => {
+          if (pressTimer) {
+            clearTimeout(pressTimer);
+            pressTimer = null;
+          }
+        });
+        hitPoly.on('contextmenu', (e) => {
+          L.DomEvent.stopPropagation(e);
+          if (e.originalEvent) e.originalEvent.preventDefault();
+          if (pressTimer) {
+            clearTimeout(pressTimer);
+            pressTimer = null;
+          }
+          promptDelete();
+        });
       });
     });
   }
@@ -798,21 +1004,27 @@ window.App = (() => {
     }, 350);
   }
 
-  // --- 手書き経由ルート（既存線の投影点分割・差し替え接続連動） ---
+  // --- 手書き経由ルート（3モード選択・異種モード間の自動連続結合＆投影点分割） ---
+  function getTotalHandSegmentCount() {
+    normalizeAllHandRoutes();
+    return state.handRoutes.reduce((sum, hr) => sum + (Array.isArray(hr.segments) ? hr.segments.length : 1), 0);
+  }
+
   function openDrawModeModal(origin) {
     drawOriginScreen = origin;
     const clearBtn = document.getElementById('btn-clear-hand-routes');
     if (clearBtn) {
-      const count = state.handRoutes.length;
-      clearBtn.style.display = count > 0 ? 'block' : 'none';
-      clearBtn.textContent = `🗑️ 登録済みの経由ルートを一括削除（${count}件）`;
+      const segCount = getTotalHandSegmentCount();
+      clearBtn.style.display = segCount > 0 ? 'block' : 'none';
+      clearBtn.textContent = `🗑️ 登録済みの経由ルートを一括削除（${segCount}区間）`;
     }
     document.getElementById('draw-mode-modal').style.display = 'flex';
   }
 
   function clearAllHandRoutes() {
-    if (state.handRoutes.length === 0) return;
-    if (!confirm(`登録済みの手書き経由ルート（${state.handRoutes.length}件）をすべて削除しますか？`)) return;
+    const segCount = getTotalHandSegmentCount();
+    if (segCount === 0) return;
+    if (!confirm(`登録済みの手書き経由ルート（${segCount}区間）をすべて削除しますか？`)) return;
     state.handRoutes = [];
     handRouteLayerGroup.clearLayers();
     clearComputedRouteCache();
@@ -847,7 +1059,7 @@ window.App = (() => {
   }
 
   function startDrawCanvas(mode) {
-    drawMode = mode;
+    drawMode = normalizeMode(mode);
     rawPixelPoints = [];
     map.dragging.disable();
     map.touchZoom.disable();
@@ -862,8 +1074,13 @@ window.App = (() => {
     canvas.height = stage.clientHeight;
     canvas.style.display = 'block';
 
-    document.getElementById('draw-mode-text').textContent =
-      mode === 'major' ? '【主要道路モード】指でなぞって離す' : '【解禁モード】指でなぞって離す';
+    const bannerLabel =
+      drawMode === 'major_hwy'
+        ? '【主要道路・高速優先】指でなぞって離す'
+        : drawMode === 'major_no_hwy'
+          ? '【主要道路・高速禁止】指でなぞって離す'
+          : '【解禁モード】指でなぞって離す';
+    document.getElementById('draw-mode-text').textContent = bannerLabel;
     document.getElementById('draw-banner').style.display = 'flex';
   }
 
@@ -930,216 +1147,412 @@ window.App = (() => {
   function redrawTempStroke() {
     drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
     if (rawPixelPoints.length < 2) return;
-    drawCtx.strokeStyle = drawMode === 'major' ? '#f97316' : '#16a34a';
-    drawCtx.lineWidth = 7;
+
+    const strokePath = () => {
+      drawCtx.beginPath();
+      drawCtx.moveTo(rawPixelPoints[0].x, rawPixelPoints[0].y);
+      for (let i = 1; i < rawPixelPoints.length; i++) {
+        drawCtx.lineTo(rawPixelPoints[i].x, rawPixelPoints[i].y);
+      }
+      drawCtx.stroke();
+    };
+
     drawCtx.lineCap = 'round';
     drawCtx.lineJoin = 'round';
-    drawCtx.beginPath();
-    drawCtx.moveTo(rawPixelPoints[0].x, rawPixelPoints[0].y);
-    for (let i = 1; i < rawPixelPoints.length; i++) {
-      drawCtx.lineTo(rawPixelPoints[i].x, rawPixelPoints[i].y);
+
+    const mode = normalizeMode(drawMode);
+    if (mode === 'major_hwy') {
+      drawCtx.strokeStyle = '#ffffff';
+      drawCtx.lineWidth = 11;
+      strokePath();
+      drawCtx.strokeStyle = '#111827';
+      drawCtx.lineWidth = 6.5;
+      strokePath();
+    } else {
+      drawCtx.strokeStyle = mode === 'major_no_hwy' ? '#f97316' : '#16a34a';
+      drawCtx.lineWidth = 7.5;
+      strokePath();
     }
-    drawCtx.stroke();
   }
 
-  // --- 既存手書き線上の最寄り線分投影を検索 ---
-  function findNearestOnPolyline(pointLatLng, polylineLatLngs) {
-    if (!polylineLatLngs || polylineLatLngs.length === 0) {
-      return { distM: Infinity, segIdx: 0, t: 0, projLatLng: null };
-    }
-    if (polylineLatLngs.length === 1) {
-      const d = Routing.haversineMeters(pointLatLng[0], pointLatLng[1], polylineLatLngs[0][0], polylineLatLngs[0][1]);
-      return { distM: d, segIdx: 0, t: 0, projLatLng: polylineLatLngs[0] };
+  // --- 既存手書きチェーン（segments）上の最寄り線分投影を検索 ---
+  function findNearestOnSegmentedRoute(pointLatLng, hr) {
+    if (!hr || !Array.isArray(hr.segments) || hr.segments.length === 0) {
+      return { distM: Infinity, sIdx: 0, pIdx: 0, t: 0, globalPos: 0, totalSpan: 1, projLatLng: null };
     }
 
     let bestDist = Infinity;
-    let bestSegIdx = 0;
+    let bestSIdx = 0;
+    let bestPIdx = 0;
     let bestT = 0;
-    let bestProj = polylineLatLngs[0];
+    let bestGlobalPos = 0;
+    let bestProj = hr.segments[0].latlngs[0];
+    let offset = 0;
 
-    for (let i = 0; i < polylineLatLngs.length - 1; i++) {
-      const a = polylineLatLngs[i];
-      const b = polylineLatLngs[i + 1];
-      const seg = Routing.pointToSegmentMeters(pointLatLng[0], pointLatLng[1], a[0], a[1], b[0], b[1]);
-      if (seg.dist < bestDist) {
-        bestDist = seg.dist;
-        bestSegIdx = i;
-        bestT = seg.t;
-        bestProj = [Number(seg.projLat.toFixed(6)), Number(seg.projLng.toFixed(6))];
+    for (let sIdx = 0; sIdx < hr.segments.length; sIdx++) {
+      const pts = hr.segments[sIdx].latlngs;
+      for (let pIdx = 0; pIdx < pts.length - 1; pIdx++) {
+        const a = pts[pIdx];
+        const b = pts[pIdx + 1];
+        const seg = Routing.pointToSegmentMeters(pointLatLng[0], pointLatLng[1], a[0], a[1], b[0], b[1]);
+        if (seg.dist < bestDist) {
+          bestDist = seg.dist;
+          bestSIdx = sIdx;
+          bestPIdx = pIdx;
+          bestT = seg.t;
+          bestGlobalPos = offset + pIdx + seg.t;
+          bestProj = [Number(seg.projLat.toFixed(6)), Number(seg.projLng.toFixed(6))];
+        }
       }
+      offset += Math.max(1, pts.length - 1);
     }
 
     return {
       distM: bestDist,
-      segIdx: bestSegIdx,
+      sIdx: bestSIdx,
+      pIdx: bestPIdx,
       t: bestT,
+      globalPos: bestGlobalPos,
+      totalSpan: Math.max(1, offset),
       projLatLng: bestProj
     };
   }
 
+  function sliceSegmentsBefore(segments, hit) {
+    const out = [];
+    for (let i = 0; i < hit.sIdx; i++) {
+      out.push({
+        id: segments[i].id,
+        mode: normalizeMode(segments[i].mode),
+        latlngs: [...segments[i].latlngs]
+      });
+    }
+    const targetSeg = segments[hit.sIdx];
+    if (targetSeg) {
+      const slicedPts = cleanPolylineCoords(
+        [...targetSeg.latlngs.slice(0, hit.pIdx + 1), hit.projLatLng],
+        1.5
+      );
+      if (slicedPts.length >= 2) {
+        out.push({
+          id: targetSeg.id + '_head',
+          mode: normalizeMode(targetSeg.mode),
+          latlngs: slicedPts
+        });
+      }
+    }
+    return out;
+  }
+
+  function sliceSegmentsAfter(segments, hit) {
+    const out = [];
+    const targetSeg = segments[hit.sIdx];
+    if (targetSeg) {
+      const slicedPts = cleanPolylineCoords(
+        [hit.projLatLng, ...targetSeg.latlngs.slice(hit.pIdx + 1)],
+        1.5
+      );
+      if (slicedPts.length >= 2) {
+        out.push({
+          id: targetSeg.id + '_tail',
+          mode: normalizeMode(targetSeg.mode),
+          latlngs: slicedPts
+        });
+      }
+    }
+    for (let i = hit.sIdx + 1; i < segments.length; i++) {
+      out.push({
+        id: segments[i].id,
+        mode: normalizeMode(segments[i].mode),
+        latlngs: [...segments[i].latlngs]
+      });
+    }
+    return out;
+  }
+
   function getSnapThresholdMeters(lat, zoom) {
     const metersPerPixel = (156543.03392 * Math.cos((lat * Math.PI) / 180)) / Math.pow(2, zoom);
-    const tapToleranceM = metersPerPixel * 26;
-    return Math.max(150, Math.min(1800, tapToleranceM));
+    const tapToleranceM = metersPerPixel * 28;
+    return Math.max(250, Math.min(1800, tapToleranceM));
   }
 
-  // --- 既存手書き線への自動分断・差し替え / 延長 / 合流 / 新規追加 ---
-  function mergeOrReplaceHandRoute(modeUsed, matchedLatLngs, zoom) {
-    const sameModeRoutes = state.handRoutes.filter(hr => hr.mode === modeUsed && Array.isArray(hr.latlngs) && hr.latlngs.length >= 2);
-    if (sameModeRoutes.length === 0) {
-      state.handRoutes.push({
-        id: 'hr_' + Date.now(),
-        mode: modeUsed,
-        latlngs: matchedLatLngs
-      });
-      return;
-    }
+  // --- 吸着前に逆向きストロークを順方向へ自動補正（上下線分離の逆走車線吸着を防止） ---
+  function orientRawStrokeForward(rawLatLngs, zoom) {
+    if (!Array.isArray(rawLatLngs) || rawLatLngs.length < 2) return rawLatLngs;
+    normalizeAllHandRoutes();
 
-    const newStart = matchedLatLngs[0];
-    const newEnd = matchedLatLngs[matchedLatLngs.length - 1];
-    const thresholdM = getSnapThresholdMeters(newStart[0], zoom);
+    const rawStart = rawLatLngs[0];
+    const rawEnd = rawLatLngs[rawLatLngs.length - 1];
+    const thresholdM = getSnapThresholdMeters(rawStart[0], zoom);
 
-    let bestTarget = null;
-    let bestCombinedScore = Infinity;
-
-    for (const hr of sameModeRoutes) {
-      const nearStart = findNearestOnPolyline(newStart, hr.latlngs);
-      const nearEnd = findNearestOnPolyline(newEnd, hr.latlngs);
-      const minEndpointDist = Math.min(nearStart.distM, nearEnd.distM);
-
-      if (minEndpointDist <= thresholdM) {
-        const score = Math.min(nearStart.distM, thresholdM * 1.5) + Math.min(nearEnd.distM, thresholdM * 1.5);
-        if (score < bestCombinedScore) {
-          bestCombinedScore = score;
-          bestTarget = { hr, nearStart, nearEnd };
+    // 1. 既存チェーンの末尾へ後ろから逆向きに繋げた場合（rawEnd が既存線終端付近、rawStart は離れている）
+    for (const hr of state.handRoutes) {
+      const hitStart = findNearestOnSegmentedRoute(rawStart, hr);
+      const hitEnd = findNearestOnSegmentedRoute(rawEnd, hr);
+      if (hitEnd.distM <= thresholdM && hitStart.distM > thresholdM) {
+        if (hitEnd.globalPos >= hitEnd.totalSpan * 0.75) {
+          return [...rawLatLngs].reverse();
+        }
+      }
+      // 既存チェーンの先頭からさらに手前（出発地側）へ逆向きに伸ばした場合（rawStart が既存線先頭付近）
+      if (hitStart.distM <= thresholdM && hitEnd.distM > thresholdM) {
+        if (hitStart.globalPos <= hitStart.totalSpan * 0.25) {
+          // 出発地側へ伸ばしたか目的地側へ伸ばしたかを判定
+          const baseOrigin = [state.start.lat, state.start.lng];
+          const dEndToOrigin = Routing.haversineMeters(rawEnd[0], rawEnd[1], baseOrigin[0], baseOrigin[1]);
+          const dStartToOrigin = Routing.haversineMeters(rawStart[0], rawStart[1], baseOrigin[0], baseOrigin[1]);
+          if (dEndToOrigin + 300 < dStartToOrigin) {
+            return [...rawLatLngs].reverse();
+          }
         }
       }
     }
 
-    if (!bestTarget) {
-      state.handRoutes.push({
-        id: 'hr_' + Date.now(),
-        mode: modeUsed,
-        latlngs: matchedLatLngs
-      });
-      return;
-    }
-
-    const { hr, nearStart, nearEnd } = bestTarget;
-    const existing = hr.latlngs;
-    const startAttached = nearStart.distM <= thresholdM;
-    const endAttached = nearEnd.distM <= thresholdM;
-
-    const posStart = nearStart.segIdx + nearStart.t;
-    const posEnd = nearEnd.segIdx + nearEnd.t;
-
-    let mergedLatLngs = null;
-
-    if (startAttached && endAttached) {
-      const isForwardOrder = posStart <= posEnd;
-      const firstHit = isForwardOrder ? nearStart : nearEnd;
-      const secondHit = isForwardOrder ? nearEnd : nearStart;
-      const orderedNew = isForwardOrder ? matchedLatLngs : [...matchedLatLngs].reverse();
-
-      const headPart = [...existing.slice(0, firstHit.segIdx + 1), firstHit.projLatLng];
-      const tailPart = [secondHit.projLatLng, ...existing.slice(secondHit.segIdx + 1)];
-
-      mergedLatLngs = [
-        ...headPart,
-        ...orderedNew,
-        ...tailPart
-      ];
-    } else if (startAttached && !endAttached) {
-      const headPart = [...existing.slice(0, nearStart.segIdx + 1), nearStart.projLatLng];
-      mergedLatLngs = [
-        ...headPart,
-        ...matchedLatLngs
-      ];
-    } else if (!startAttached && endAttached) {
-      const tailPart = [nearEnd.projLatLng, ...existing.slice(nearEnd.segIdx + 1)];
-      mergedLatLngs = [
-        ...matchedLatLngs,
-        ...tailPart
-      ];
-    }
-
-    if (mergedLatLngs && mergedLatLngs.length >= 2) {
-      const cleaned = [mergedLatLngs[0]];
-      for (let i = 1; i < mergedLatLngs.length; i++) {
-        const prev = cleaned[cleaned.length - 1];
-        const curr = mergedLatLngs[i];
-        if (Routing.haversineMeters(prev[0], prev[1], curr[0], curr[1]) >= 2) {
-          cleaned.push(curr);
-        }
-      }
-      if (cleaned.length >= 2) {
-        hr.latlngs = cleaned;
-        return;
-      }
-    }
-
-    state.handRoutes.push({
-      id: 'hr_' + Date.now(),
-      mode: modeUsed,
-      latlngs: matchedLatLngs
-    });
-  }
-
-  // --- 手書き線が接続される区間起点（出発地または直前の経由地）を特定 ---
-  function getCurrentSegmentOriginLatLng(rawLatLngs) {
+    // 2. 既存線に接していない新規ストロークが目的地側→出発地側へ逆向きに引かれた場合
     const basePoints = [
       state.start,
       ...(state.waypoints || []),
       state.dest
     ].filter(p => p && Number.isFinite(p.lat) && Number.isFinite(p.lng));
 
-    if (basePoints.length === 0) return null;
-    if (basePoints.length === 1 || !Array.isArray(rawLatLngs) || rawLatLngs.length === 0) {
-      return [basePoints[0].lat, basePoints[0].lng];
-    }
+    if (basePoints.length >= 2 && Routing.polylineLengthMeters(rawLatLngs) >= 400) {
+      const midPt = rawLatLngs[Math.floor(rawLatLngs.length / 2)];
+      let bestLegIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < basePoints.length - 1; i++) {
+        const seg = Routing.pointToSegmentMeters(
+          midPt[0], midPt[1],
+          basePoints[i].lat, basePoints[i].lng,
+          basePoints[i + 1].lat, basePoints[i + 1].lng
+        );
+        if (seg.dist < bestDist) {
+          bestDist = seg.dist;
+          bestLegIdx = i;
+        }
+      }
+      const legA = [basePoints[bestLegIdx].lat, basePoints[bestLegIdx].lng];
+      const legB = [basePoints[bestLegIdx + 1].lat, basePoints[bestLegIdx + 1].lng];
+      const distNormal =
+        Routing.haversineMeters(legA[0], legA[1], rawStart[0], rawStart[1]) +
+        Routing.haversineMeters(rawEnd[0], rawEnd[1], legB[0], legB[1]);
+      const distReversed =
+        Routing.haversineMeters(legA[0], legA[1], rawEnd[0], rawEnd[1]) +
+        Routing.haversineMeters(rawStart[0], rawStart[1], legB[0], legB[1]);
 
-    const midPt = rawLatLngs[Math.floor(rawLatLngs.length / 2)];
-    let bestLegIdx = 0;
-    let bestDist = Infinity;
-
-    for (let i = 0; i < basePoints.length - 1; i++) {
-      const a = basePoints[i];
-      const b = basePoints[i + 1];
-      const seg = Routing.pointToSegmentMeters(midPt[0], midPt[1], a.lat, a.lng, b.lat, b.lng);
-      if (seg.dist < bestDist) {
-        bestDist = seg.dist;
-        bestLegIdx = i;
+      if (distReversed + 600 < distNormal) {
+        return [...rawLatLngs].reverse();
       }
     }
 
-    const originPt = basePoints[bestLegIdx];
-    return [originPt.lat, originPt.lng];
+    return rawLatLngs;
+  }
+
+  async function buildBridgeSegmentIfNeeded(ptA, ptB, modeA, modeB, bridgeMode) {
+    if (!ptA || !ptB) return null;
+    const dist = Routing.haversineMeters(ptA[0], ptA[1], ptB[0], ptB[1]);
+    if (dist <= 22) return null;
+    const bridgePts = await Routing.computeTransitionBridge(ptA, ptB, modeA, modeB);
+    const cleaned = cleanPolylineCoords(bridgePts, 1.5);
+    if (cleaned.length < 2) return null;
+    return {
+      id: 'seg_bridge_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+      mode: normalizeMode(bridgeMode),
+      latlngs: cleaned
+    };
+  }
+
+  // --- 異種モード対応：既存手書き線への1本自動結合・投影点分割差し替え・ICランプ橋渡し ---
+  async function mergeOrReplaceHandRoute(rawModeUsed, rawLatLngs, matchedLatLngs, zoom) {
+    const modeUsed = normalizeMode(rawModeUsed);
+    normalizeAllHandRoutes();
+
+    const newSeg = {
+      id: 'seg_' + Date.now(),
+      mode: modeUsed,
+      latlngs: cleanPolylineCoords(matchedLatLngs, 1.5)
+    };
+    if (newSeg.latlngs.length < 2) return;
+
+    if (state.handRoutes.length === 0) {
+      const created = rebuildHandRouteFlattened({
+        id: 'hr_' + Date.now(),
+        segments: [newSeg]
+      });
+      if (created) state.handRoutes.push(created);
+      return;
+    }
+
+    const newStart = newSeg.latlngs[0];
+    const newEnd = newSeg.latlngs[newSeg.latlngs.length - 1];
+    const rawStart = rawLatLngs && rawLatLngs.length > 0 ? rawLatLngs[0] : newStart;
+    const rawEnd = rawLatLngs && rawLatLngs.length > 0 ? rawLatLngs[rawLatLngs.length - 1] : newEnd;
+    const thresholdM = getSnapThresholdMeters(newStart[0], zoom);
+
+    // 各既存チェーンに対して始点・終点の接触判定（指の描画点・道路吸着点の近い方を採用）
+    let bestStartMatch = null;
+    let bestEndMatch = null;
+
+    for (const hr of state.handRoutes) {
+      const hitMatchS = findNearestOnSegmentedRoute(newStart, hr);
+      const hitRawS = findNearestOnSegmentedRoute(rawStart, hr);
+      const nearStart = hitMatchS.distM <= hitRawS.distM ? hitMatchS : hitRawS;
+
+      const hitMatchE = findNearestOnSegmentedRoute(newEnd, hr);
+      const hitRawE = findNearestOnSegmentedRoute(rawEnd, hr);
+      const nearEnd = hitMatchE.distM <= hitRawE.distM ? hitMatchE : hitRawE;
+
+      if (nearStart.distM <= thresholdM) {
+        if (!bestStartMatch || nearStart.distM < bestStartMatch.hit.distM) {
+          bestStartMatch = { hr, hit: nearStart };
+        }
+      }
+      if (nearEnd.distM <= thresholdM) {
+        if (!bestEndMatch || nearEnd.distM < bestEndMatch.hit.distM) {
+          bestEndMatch = { hr, hit: nearEnd };
+        }
+      }
+    }
+
+    if (!bestStartMatch && !bestEndMatch) {
+      const created = rebuildHandRouteFlattened({
+        id: 'hr_' + Date.now(),
+        segments: [newSeg]
+      });
+      if (created) state.handRoutes.push(created);
+      return;
+    }
+
+    // ケースA：別々の2本の既存手書きチェーンの間を橋渡しして1本に結合
+    if (bestStartMatch && bestEndMatch && bestStartMatch.hr.id !== bestEndMatch.hr.id) {
+      const hrA = bestStartMatch.hr;
+      const hrB = bestEndMatch.hr;
+      const headSegs = sliceSegmentsBefore(hrA.segments, bestStartMatch.hit);
+      const tailSegs = sliceSegmentsAfter(hrB.segments, bestEndMatch.hit);
+
+      const combinedSegs = [...headSegs];
+      if (headSegs.length > 0) {
+        const lastHead = headSegs[headSegs.length - 1];
+        const headEndPt = lastHead.latlngs[lastHead.latlngs.length - 1];
+        const b1 = await buildBridgeSegmentIfNeeded(headEndPt, newStart, lastHead.mode, modeUsed, modeUsed);
+        if (b1) combinedSegs.push(b1);
+      }
+      combinedSegs.push(newSeg);
+      if (tailSegs.length > 0) {
+        const firstTail = tailSegs[0];
+        const tailStartPt = firstTail.latlngs[0];
+        const b2 = await buildBridgeSegmentIfNeeded(newEnd, tailStartPt, modeUsed, firstTail.mode, firstTail.mode);
+        if (b2) combinedSegs.push(b2);
+        combinedSegs.push(...tailSegs);
+      }
+
+      hrA.segments = combinedSegs;
+      rebuildHandRouteFlattened(hrA);
+      state.handRoutes = state.handRoutes.filter(r => r.id !== hrB.id);
+      return;
+    }
+
+    // ケースB：同一の既存手書きチェーンに対する途中差し替え / 末尾延長 / 先頭接続
+    const targetHr = bestStartMatch ? bestStartMatch.hr : bestEndMatch.hr;
+    const hitS = bestStartMatch && bestStartMatch.hr.id === targetHr.id ? bestStartMatch.hit : null;
+    const hitE = bestEndMatch && bestEndMatch.hr.id === targetHr.id ? bestEndMatch.hit : null;
+
+    if (hitS && hitE) {
+      const isForward = hitS.globalPos <= hitE.globalPos;
+      const firstHit = isForward ? hitS : hitE;
+      const secondHit = isForward ? hitE : hitS;
+      const orderedPts = isForward ? newSeg.latlngs : [...newSeg.latlngs].reverse();
+      const midSeg = { id: newSeg.id, mode: modeUsed, latlngs: orderedPts };
+
+      const headSegs = sliceSegmentsBefore(targetHr.segments, firstHit);
+      const tailSegs = sliceSegmentsAfter(targetHr.segments, secondHit);
+
+      const nextSegs = [...headSegs];
+      if (headSegs.length > 0) {
+        const lastHead = headSegs[headSegs.length - 1];
+        const headEndPt = lastHead.latlngs[lastHead.latlngs.length - 1];
+        const b1 = await buildBridgeSegmentIfNeeded(headEndPt, midSeg.latlngs[0], lastHead.mode, modeUsed, modeUsed);
+        if (b1) nextSegs.push(b1);
+      } else {
+        const b1 = await buildBridgeSegmentIfNeeded(firstHit.projLatLng, midSeg.latlngs[0], targetHr.segments[firstHit.sIdx].mode, modeUsed, modeUsed);
+        if (b1) nextSegs.push(b1);
+      }
+
+      nextSegs.push(midSeg);
+
+      const midEndPt = midSeg.latlngs[midSeg.latlngs.length - 1];
+      if (tailSegs.length > 0) {
+        const firstTail = tailSegs[0];
+        const b2 = await buildBridgeSegmentIfNeeded(midEndPt, firstTail.latlngs[0], modeUsed, firstTail.mode, firstTail.mode);
+        if (b2) nextSegs.push(b2);
+        nextSegs.push(...tailSegs);
+      }
+
+      targetHr.segments = nextSegs;
+      rebuildHandRouteFlattened(targetHr);
+      return;
+    }
+
+    if (hitS && !hitE) {
+      const headSegs = sliceSegmentsBefore(targetHr.segments, hitS);
+      const nextSegs = [...headSegs];
+      const anchorPt = headSegs.length > 0
+        ? headSegs[headSegs.length - 1].latlngs[headSegs[headSegs.length - 1].latlngs.length - 1]
+        : hitS.projLatLng;
+      const prevMode = headSegs.length > 0 ? headSegs[headSegs.length - 1].mode : targetHr.segments[hitS.sIdx].mode;
+
+      const bridge = await buildBridgeSegmentIfNeeded(anchorPt, newStart, prevMode, modeUsed, modeUsed);
+      if (bridge) nextSegs.push(bridge);
+      nextSegs.push(newSeg);
+
+      targetHr.segments = nextSegs;
+      rebuildHandRouteFlattened(targetHr);
+      return;
+    }
+
+    if (!hitS && hitE) {
+      const tailSegs = sliceSegmentsAfter(targetHr.segments, hitE);
+      const nextSegs = [newSeg];
+      const anchorPt = tailSegs.length > 0 ? tailSegs[0].latlngs[0] : hitE.projLatLng;
+      const nextMode = tailSegs.length > 0 ? tailSegs[0].mode : targetHr.segments[hitE.sIdx].mode;
+
+      const bridge = await buildBridgeSegmentIfNeeded(newEnd, anchorPt, modeUsed, nextMode, nextMode);
+      if (bridge) nextSegs.push(bridge);
+      nextSegs.push(...tailSegs);
+
+      targetHr.segments = nextSegs;
+      rebuildHandRouteFlattened(targetHr);
+    }
   }
 
   async function finishStroke() {
     if (!isDrawing) return;
     isDrawing = false;
-    const modeUsed = drawMode;
+    const modeUsed = normalizeMode(drawMode);
     const pointsCopy = [...rawPixelPoints];
     const currentZoom = map.getZoom();
     cancelInteractiveMode();
 
     if (pointsCopy.length < 4) return;
 
-    const rawLatLngs = [];
+    const sampledRaw = [];
     let lastPx = null;
     for (let i = 0; i < pointsCopy.length; i++) {
       const pt = pointsCopy[i];
       if (!lastPx || Math.hypot(pt.x - lastPx.x, pt.y - lastPx.y) >= 14 || i === pointsCopy.length - 1) {
         const ll = map.containerPointToLatLng([pt.x, pt.y]);
-        rawLatLngs.push([Number(ll.lat.toFixed(6)), Number(ll.lng.toFixed(6))]);
+        sampledRaw.push([Number(ll.lat.toFixed(6)), Number(ll.lng.toFixed(6))]);
         lastPx = pt;
       }
     }
 
     const spinner = document.getElementById('routing-spinner');
     if (spinner) {
-      spinner.textContent = modeUsed === 'major' ? '⏳ 主要道路へ吸着中...' : '⏳ 解禁モードで道路へ吸着中...';
+      spinner.textContent =
+        modeUsed === 'major_hwy'
+          ? '⏳ 高速道路・ICへ優先吸着中...'
+          : modeUsed === 'major_no_hwy'
+            ? '⏳ 国道・幹線道路へ吸着中...'
+            : '⏳ 解禁モードで道路へ吸着中...';
       spinner.style.display = 'block';
     }
 
@@ -1154,15 +1567,15 @@ window.App = (() => {
         }
       }
 
+      const rawLatLngs = orientRawStrokeForward(sampledRaw, currentZoom);
       const useHighways = Boolean(state.options && state.options.useHighways === true);
-      const originLatLng = getCurrentSegmentOriginLatLng(rawLatLngs);
-      const matchRes = await Routing.matchHandStroke(rawLatLngs, modeUsed, useHighways, currentZoom, originLatLng);
+      const matchRes = await Routing.matchHandStroke(rawLatLngs, modeUsed, useHighways, currentZoom);
       if (!matchRes.ok) {
         alert(matchRes.reason);
         return;
       }
 
-      mergeOrReplaceHandRoute(modeUsed, matchRes.latlngs, currentZoom);
+      await mergeOrReplaceHandRoute(modeUsed, rawLatLngs, matchRes.latlngs, currentZoom);
 
       shouldFitBoundsNextRender = false;
       await renderAllMapElements();
@@ -1207,7 +1620,7 @@ window.App = (() => {
     if (enabled && apiKey) {
       trafficOverlayLayer = L.tileLayer(
         `https://api.tomtom.com/maps/orbis/traffic/tile/flow/{z}/{x}/{y}.png?apiVersion=1&key=${encodeURIComponent(apiKey)}&style=light`,
-        { opacity: 0.85, maxZoom: 19 }
+        { opacity: 0.4, maxZoom: 19 }
       ).addTo(map);
       trafficLayerOn = true;
     } else {
