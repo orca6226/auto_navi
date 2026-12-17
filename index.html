@@ -238,19 +238,25 @@
   </section>
 </div>
 
-<!-- 手書きモード選択モーダル（主要道路モード ／ 解禁モード） -->
+<!-- 手書きモード選択モーダル（3モード：高速禁止 ／ 高速優先 ／ 解禁） -->
 <div id="draw-mode-modal" class="modal-backdrop">
   <div class="modal-card">
     <h3>経由ルート追加（手書きモード選択）</h3>
     <p class="modal-desc">
-      地図画面へ切り替わり、指でなぞったラインを指定種別の道路へ厳密に吸着させます。
+      指でなぞった軌跡を指定種別の道路へ滑らかに吸着します。異なるモードの線も繋げて描くと1本に連続結合されます。
     </p>
     <div class="modal-btn-stack">
-      <button class="btn-primary-large modal-btn orange" type="button" onclick="App.confirmStartDraw('major')">
-        ✏️ 主要道路モード（国道・県道のみ）
+      <button class="btn-primary-large modal-btn orange" type="button" onclick="App.confirmStartDraw('major_no_hwy')">
+        <span>🟠 主要道路（高速禁止）</span>
+        <small class="modal-btn-sub">国道バイパス・一般国道優先（下道指定）</small>
       </button>
-      <button class="btn-primary-large modal-btn green" type="button" onclick="App.confirmStartDraw('free')">
-        ✏️ 解禁モード（農道・生活道路も吸着可）
+      <button class="btn-primary-large modal-btn charcoal-halo" type="button" onclick="App.confirmStartDraw('major_hwy')">
+        <span>⚫ 主要道路（高速優先）</span>
+        <small class="modal-btn-sub">高速道路・IC周辺へ優先吸着（白フチ黒線）</small>
+      </button>
+      <button class="btn-primary-large modal-btn green" type="button" onclick="App.confirmStartDraw('unlock')">
+        <span>🟢 解禁モード（細街路OK）</span>
+        <small class="modal-btn-sub">県道・生活道路も含めて軌跡どおり吸着</small>
       </button>
       <button id="btn-clear-hand-routes" class="mini-action-btn danger full" type="button" onclick="App.clearAllHandRoutes()">
         🗑️ 登録済みの経由ルートを一括削除
@@ -284,7 +290,7 @@
   <div class="modal-card">
     <h3>TomTom 交通状況レイヤー設定</h3>
     <p class="modal-desc">
-      無料のTomTom APIキーを保存すると、白黒地図上にリアルタイム渋滞レイヤー（flow/relative0）をON/OFF表示できます。
+      無料のTomTom APIキーを保存すると、白黒地図上にリアルタイム渋滞レイヤー（Orbis Maps）をON/OFF表示できます。
     </p>
     <input id="tomtom-key-input" class="text-input full" type="text" placeholder="TomTom API Key を入力" />
     <div class="modal-foot-split">
