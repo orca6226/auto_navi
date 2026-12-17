@@ -6,7 +6,8 @@
   --border-color: #d1d5db;
   --route-auto: #2563eb;
   --route-hand-major: #f97316;
-  --route-hand-free: #16a34a;
+  --route-hand-hwy: #111827;
+  --route-hand-unlock: #16a34a;
   --circle-ok: #16a34a;
   --circle-ng: #dc2626;
   --nav-yellow: #facc15;
@@ -1008,15 +1009,33 @@ body, html {
 }
 
 .modal-btn {
-  padding: 12px;
+  padding: 11px 12px;
   font-size: 14px;
   margin: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: 52px;
 }
 
-.modal-btn.orange { background: #f97316; }
-.modal-btn.green { background: #16a34a; }
-.modal-btn.blue { background: #2563eb; }
-.modal-btn.dark { background: #111827; }
+.modal-btn-sub {
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.92;
+}
+
+.modal-btn.orange { background: #f97316; color: #ffffff; }
+.modal-btn.charcoal-halo {
+  background: #111827;
+  color: #ffffff;
+  border: 2.5px solid #ffffff;
+  box-shadow: 0 0 0 2px #111827, 0 4px 10px rgba(0, 0, 0, 0.22);
+}
+.modal-btn.green { background: #16a34a; color: #ffffff; }
+.modal-btn.blue { background: #2563eb; color: #ffffff; }
+.modal-btn.dark { background: #111827; color: #ffffff; }
 
 .modal-foot-split {
   display: flex;
