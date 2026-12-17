@@ -592,12 +592,16 @@ window.Routing = (() => {
     return results.slice(0, 8);
   }
 
-  // --- 解禁エリアの主要道路接続チェック（一般県道tertiary含め＋狭路タグ除外） ---
+  // --- 解禁エリアの主要道路接続チェック（一般県道tertiary含め＋狭路タグ除外＋未設定座標ガード） ---
   async function checkAllPointsMajorConnection(points, useHighways = true) {
     if (!points || points.length === 0) return;
+    const validPoints = points.filter(
+      pt => pt && typeof pt.lat === 'number' && typeof pt.lng === 'number' && Number.isFinite(pt.lat) && Number.isFinite(pt.lng)
+    );
+    if (validPoints.length === 0) return;
     const majorRegex = useHighways ? MAJOR_HIGHWAYS_WITH_HWY : MAJOR_HIGHWAYS_NO_HWY;
 
-    const subQueries = points
+    const subQueries = validPoints
       .map(pt => `way(around:${pt.radius},${pt.lat.toFixed(5)},${pt.lng.toFixed(5)})["highway"~"^(${majorRegex})$"]["access"!~"^(private|no)$"];`)
       .join('\n');
     const query = `[out:json][timeout:10];(\n${subQueries}\n);out tags geom;`;
@@ -609,7 +613,7 @@ window.Routing = (() => {
         return !isNarrowOrRestrictedRoad(el.tags, { allowTightFreeMode: false });
       });
 
-      points.forEach(pt => {
+      validPoints.forEach(pt => {
         let bestDist = Infinity;
         let bestNode = null;
         for (const w of ways) {
@@ -627,7 +631,7 @@ window.Routing = (() => {
         pt.nearestMajorPoint = pt.connected ? bestNode : null;
       });
     } catch (e) {
-      points.forEach(pt => {
+      validPoints.forEach(pt => {
         pt.connected = pt.radius >= 800;
         pt.nearestMajorPoint = null;
       });
@@ -1847,6 +1851,60 @@ window.Routing = (() => {
     return combined.length >= 2 ? combined : null;
   }
 
+  // --- 四角エリア削除で分断された中間区間の両端を最寄り主要道へ再吸着し、モードに従って滑らか再接続 ---
+  async function reconnectSplitSegment(entryPt, exitPt, entryBearing, exitBearing, rawMode, baseUseHighways = false, zoom = 13) {
+    const mode = normalizeHandMode(rawMode);
+    if (!entryPt || !exitPt) return null;
+
+    const fallbackBearing = bearingDeg(entryPt[0], entryPt[1], exitPt[0], exitPt[1]);
+    const anchors = [
+      {
+        lat: entryPt[0],
+        lng: entryPt[1],
+        bearing: typeof entryBearing === 'number' && Number.isFinite(entryBearing) ? entryBearing : fallbackBearing
+      },
+      {
+        lat: exitPt[0],
+        lng: exitPt[1],
+        bearing: typeof exitBearing === 'number' && Number.isFinite(exitBearing) ? exitBearing : fallbackBearing
+      }
+    ];
+
+    let snappedAnchors = anchors.map(a => ({ lat: a.lat, lng: a.lng, heading: a.bearing, highway: '', snapped: false }));
+    try {
+      const snapRes = await snapAnchorsWithRoadWeights(anchors, mode, Math.max(13, zoom));
+      if (snapRes && Array.isArray(snapRes.snappedAnchors) && snapRes.snappedAnchors.length >= 2) {
+        snappedAnchors = snapRes.snappedAnchors;
+      }
+    } catch (e) {}
+
+    try {
+      const valRes = await routeHandAnchorsViaValhalla(snappedAnchors, mode, baseUseHighways, true);
+      if (valRes && Array.isArray(valRes.latlngs) && valRes.latlngs.length >= 2) {
+        if (mode === 'major_no_hwy' && valRes.touchedMotorway) {
+          try {
+            const strictNoHwy = await routeHandAnchorsViaOverpassAStar(snappedAnchors, 'major_no_hwy');
+            if (strictNoHwy && strictNoHwy.length >= 2) {
+              return strictNoHwy;
+            }
+          } catch (eStrict) {}
+        }
+        return valRes.latlngs;
+      }
+    } catch (eVal) {
+      console.warn('[Routing] reconnectSplitSegment Valhalla failed, falling back to Overpass A*:', eVal.message);
+    }
+
+    try {
+      const aStarLatLngs = await routeHandAnchorsViaOverpassAStar(snappedAnchors, mode);
+      if (aStarLatLngs && aStarLatLngs.length >= 2) {
+        return aStarLatLngs;
+      }
+    } catch (eAStar) {}
+
+    return [entryPt, exitPt];
+  }
+
   // --- 異種モード結合時の継ぎ目（ICランプ〜一般国道等）を道路形状で滑らかに橋渡し ---
   async function computeTransitionBridge(ptA, ptB, modeA, modeB) {
     const d = haversineMeters(ptA[0], ptA[1], ptB[0], ptB[1]);
@@ -2004,6 +2062,7 @@ window.Routing = (() => {
     computeMainRoute,
     computeFreeReroute,
     computeTransitionBridge,
+    reconnectSplitSegment,
     matchHandStroke,
     buildTurnSteps
   };

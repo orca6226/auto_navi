@@ -23,10 +23,10 @@ window.App = (() => {
     dest: {
       id: 'dest',
       type: 'dest',
-      name: '魚津・海の駅周辺',
-      resolvedName: '魚津・海の駅周辺',
-      lat: 36.8265,
-      lng: 137.3982,
+      name: '',
+      resolvedName: '',
+      lat: null,
+      lng: null,
       radius: 1000,
       connected: true,
       nearestMajorPoint: null
@@ -48,6 +48,7 @@ window.App = (() => {
   let navAddWpOnMapClick = false;
 
   let pickMapTarget = null; // 'start' | 'dest' | wpId | null
+  let pickOriginScreen = 1;
   let selectedCirclePointId = null;
   let trafficLayerOn = false;
   let trafficOverlayLayer = null;
@@ -56,12 +57,17 @@ window.App = (() => {
   let shouldFitBoundsNextRender = true;
   let isComputingRoute = false;
   let isResolvingScreen1 = false;
+  let isRouteDirty = false;
+  const lastSearchedQueryByTarget = {};
 
-  // --- 手書きモード状態 ---
+  // --- 手書きモード・範囲修正モード状態 ---
   let drawOriginScreen = 'screen2';
   let drawMode = null;
   let isDrawing = false;
   let rawPixelPoints = [];
+  let isRectEraseMode = false;
+  let rectStartPx = null;
+  let rectEndPx = null;
 
   // --- Leaflet 初期化（手書き線を自動ルートより常に前面へ固定する専用ペイン構成） ---
   const map = L.map('map', { zoomControl: false, tap: true }).setView(DEFAULT_CENTER, 12);
@@ -194,6 +200,20 @@ window.App = (() => {
       .replace(/'/g, '&#39;');
   }
 
+  function hasValidCoords(pt) {
+    return Boolean(
+      pt &&
+      typeof pt.lat === 'number' &&
+      typeof pt.lng === 'number' &&
+      Number.isFinite(pt.lat) &&
+      Number.isFinite(pt.lng)
+    );
+  }
+
+  function getValidAllPoints() {
+    return [state.start, ...state.waypoints, state.dest].filter(hasValidCoords);
+  }
+
   function formatCoordLabel(lat, lng) {
     return `地図指定 (${Number(lat).toFixed(3)}, ${Number(lng).toFixed(3)})`;
   }
@@ -257,26 +277,184 @@ window.App = (() => {
     }
 
     if (num === 1) {
-      cancelInteractiveMode();
+      cancelInteractiveMode(false);
       renderScreen1Lists();
     } else {
-      const allPoints = [state.start, ...state.waypoints, state.dest].filter(Boolean);
+      const allPoints = getValidAllPoints();
       drawCirclesAndMarkersOnly(allPoints);
+      drawHandRoutesOnly();
 
       setTimeout(() => {
         map.invalidateSize();
         if (num === 2 && !skipAutoRender) {
           shouldFitBoundsNextRender = true;
           renderAllMapElements();
+        } else if (num === 2) {
+          updateScreen2ActionButton();
         }
       }, 60);
     }
   }
 
-  // --- 画面① スリムリスト＆裏側自動ジオコーディング ---
+  // --- 画面① スリムリスト＆入力確定時検索候補プルダウン ---
+  function getDropdownEl(targetId) {
+    if (targetId === 'start') return document.getElementById('dropdown-start');
+    if (targetId === 'dest') return document.getElementById('dropdown-dest');
+    return document.getElementById(`dropdown-wp-${targetId}`);
+  }
+
+  function getInputEl(targetId) {
+    if (targetId === 'start') return document.getElementById('input-start-name');
+    if (targetId === 'dest') return document.getElementById('input-dest-name');
+    return document.getElementById(`input-wp-${targetId}`);
+  }
+
+  function closeSearchDropdown(targetId) {
+    if (targetId) {
+      const el = getDropdownEl(targetId);
+      if (el) {
+        el.style.display = 'none';
+        el.innerHTML = '';
+      }
+      return;
+    }
+    document.querySelectorAll('.search-dropdown').forEach(el => {
+      el.style.display = 'none';
+      el.innerHTML = '';
+    });
+  }
+
+  function formatDistanceShort(meters) {
+    if (!Number.isFinite(meters)) return '';
+    if (meters >= 1000) return `約${(meters / 1000).toFixed(1)}km`;
+    return `約${Math.max(10, Math.round(meters / 10) * 10)}m`;
+  }
+
+  async function triggerInlinePlaceSearch(targetId, rawVal) {
+    const pt = findPointById(targetId);
+    if (!pt) return;
+    const text = (rawVal || '').trim();
+    pt.name = text;
+
+    if (!text) {
+      pt.resolvedName = '';
+      if (pt.type === 'dest') {
+        pt.lat = null;
+        pt.lng = null;
+      }
+      lastSearchedQueryByTarget[targetId] = '';
+      closeSearchDropdown(targetId);
+      autoSaveLastRoute();
+      return;
+    }
+
+    if (pt.resolvedName === text && hasValidCoords(pt)) {
+      closeSearchDropdown(targetId);
+      return;
+    }
+    if (pt === state.start && text.startsWith('現在地') && hasValidCoords(pt)) {
+      pt.resolvedName = text;
+      closeSearchDropdown(targetId);
+      return;
+    }
+    if (lastSearchedQueryByTarget[targetId] === text) {
+      return;
+    }
+    lastSearchedQueryByTarget[targetId] = text;
+
+    const dd = getDropdownEl(targetId);
+    if (dd) {
+      dd.innerHTML = '<div class="search-dropdown-head"><span>候補を検索中...</span></div>';
+      dd.style.display = 'block';
+    }
+
+    const candidates = await Routing.searchPlaces(text);
+    // 検索中に文字が書き換えられていれば古い結果を捨てる
+    const curInput = getInputEl(targetId);
+    if (curInput && curInput.value.trim() !== text) return;
+
+    if (!candidates || candidates.length === 0) {
+      if (dd) {
+        dd.innerHTML = `
+          <div class="search-dropdown-head">
+            <span>候補が見つかりませんでした</span>
+            <button type="button" class="search-dropdown-close" onclick="App.closeSearchDropdown('${targetId}')">✕</button>
+          </div>
+        `;
+        dd.style.display = 'block';
+      }
+      return;
+    }
+
+    // 現在地（出発地座標、未確定時はデフォルト中心）から近い順にソート
+    const refLat = hasValidCoords(state.start) ? state.start.lat : DEFAULT_CENTER[0];
+    const refLng = hasValidCoords(state.start) ? state.start.lng : DEFAULT_CENTER[1];
+    const sorted = candidates
+      .map(c => ({
+        ...c,
+        distM: Routing.haversineMeters(refLat, refLng, c.lat, c.lng)
+      }))
+      .sort((a, b) => a.distM - b.distM);
+
+    // 候補が1件のみならそのまま確定
+    if (sorted.length === 1) {
+      const only = sorted[0];
+      pt.lat = only.lat;
+      pt.lng = only.lng;
+      pt.name = only.title || text;
+      pt.resolvedName = pt.name;
+      if (curInput) curInput.value = pt.name;
+      lastSearchedQueryByTarget[targetId] = pt.name;
+      closeSearchDropdown(targetId);
+      autoSaveLastRoute();
+      return;
+    }
+
+    // 複数件ヒット時は直下にプルダウン表示（上が近い順）
+    if (!dd) return;
+    dd.innerHTML = '';
+    const head = document.createElement('div');
+    head.className = 'search-dropdown-head';
+    head.innerHTML = `
+      <span>近い順に候補を表示（${sorted.length}件）</span>
+      <button type="button" class="search-dropdown-close">✕</button>
+    `;
+    head.querySelector('.search-dropdown-close').addEventListener('click', () => closeSearchDropdown(targetId));
+    dd.appendChild(head);
+
+    const list = document.createElement('div');
+    list.className = 'search-dropdown-list';
+    sorted.forEach(item => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'search-dropdown-item';
+      btn.innerHTML = `
+        <div class="search-dropdown-title-row">
+          <span class="search-dropdown-title">${escapeHtml(item.title)}</span>
+          <span class="search-dropdown-dist">${escapeHtml(formatDistanceShort(item.distM))}</span>
+        </div>
+        <div class="search-dropdown-sub">${escapeHtml(item.subtitle || '')}</div>
+      `;
+      btn.addEventListener('click', () => {
+        pt.lat = item.lat;
+        pt.lng = item.lng;
+        pt.name = item.title;
+        pt.resolvedName = item.title;
+        const inp = getInputEl(targetId);
+        if (inp) inp.value = item.title;
+        lastSearchedQueryByTarget[targetId] = item.title;
+        closeSearchDropdown(targetId);
+        autoSaveLastRoute();
+      });
+      list.appendChild(btn);
+    });
+    dd.appendChild(list);
+    dd.style.display = 'block';
+  }
+
   function renderScreen1Lists() {
-    document.getElementById('input-start-name').value = state.start.name;
-    document.getElementById('input-dest-name').value = state.dest.name;
+    document.getElementById('input-start-name').value = state.start.name || '';
+    document.getElementById('input-dest-name').value = state.dest.name || '';
 
     const chkHwy = document.getElementById('chk-use-highways');
     if (chkHwy) chkHwy.checked = Boolean(state.options && state.options.useHighways === true);
@@ -297,14 +475,22 @@ window.App = (() => {
         <div class="input-row">
           <input id="input-wp-${wp.id}" class="text-input" type="text" value="${escapeHtml(wp.name)}" placeholder="経由地名・住所を入力" />
         </div>
+        <div id="dropdown-wp-${wp.id}" class="search-dropdown" style="display:none;"></div>
       `;
       wpContainer.appendChild(card);
 
       const inputEl = card.querySelector(`#input-wp-${wp.id}`);
-      inputEl.addEventListener('input', (e) => {
-        wp.name = e.target.value;
+      inputEl.addEventListener('change', (e) => {
+        updateWaypointName(wp.id, e.target.value);
+        triggerInlinePlaceSearch(wp.id, e.target.value);
       });
-      inputEl.addEventListener('change', (e) => updateWaypointName(wp.id, e.target.value));
+      inputEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          updateWaypointName(wp.id, e.target.value);
+          triggerInlinePlaceSearch(wp.id, e.target.value);
+        }
+      });
     });
 
     updateMemoryBadges();
@@ -317,6 +503,7 @@ window.App = (() => {
   }
 
   async function resolveUnconfirmedPointsFromInputs() {
+    closeSearchDropdown();
     const startVal = document.getElementById('input-start-name').value.trim();
     const destVal = document.getElementById('input-dest-name').value.trim();
     state.start.name = startVal;
@@ -333,15 +520,18 @@ window.App = (() => {
       { label: '目的地', pt: state.dest, text: destVal }
     ];
 
+    const refLat = hasValidCoords(state.start) ? state.start.lat : DEFAULT_CENTER[0];
+    const refLng = hasValidCoords(state.start) ? state.start.lng : DEFAULT_CENTER[1];
+
     for (const item of targets) {
       if (!item.text) {
         alert(`${item.label}を入力するか、「🗺️ 地図指定」で位置を決めてください。`);
         return false;
       }
-      if (item.pt.resolvedName === item.text) {
+      if (item.pt.resolvedName === item.text && hasValidCoords(item.pt)) {
         continue;
       }
-      if (item.pt === state.start && item.text.startsWith('現在地')) {
+      if (item.pt === state.start && item.text.startsWith('現在地') && hasValidCoords(item.pt)) {
         item.pt.resolvedName = item.text;
         continue;
       }
@@ -350,11 +540,20 @@ window.App = (() => {
         alert(`「${item.text}」（${item.label}）の場所が見つかりませんでした。地名を少し変えるか、「🗺️ 地図指定」をお試しください。`);
         return false;
       }
-      const top = candidates[0];
+      // 現在地から最も近い候補を採用
+      const sorted = candidates
+        .map(c => ({ ...c, distM: Routing.haversineMeters(refLat, refLng, c.lat, c.lng) }))
+        .sort((a, b) => a.distM - b.distM);
+      const top = sorted[0];
       item.pt.lat = top.lat;
       item.pt.lng = top.lng;
       item.pt.name = item.text;
       item.pt.resolvedName = item.text;
+    }
+
+    if (!hasValidCoords(state.start) || !hasValidCoords(state.dest)) {
+      alert('出発地または目的地の位置が未設定です。住所を入力するか「🗺️ 地図指定」をお使いください。');
+      return false;
     }
     return true;
   }
@@ -388,27 +587,55 @@ window.App = (() => {
   }
 
   function pickPointOnMap(targetId) {
+    closeSearchDropdown();
+    pickOriginScreen = currentScreen;
     pickMapTarget = targetId;
     addWpOnMapClick = false;
     navAddWpOnMapClick = false;
-    goToScreen(2);
+    isRectEraseMode = false;
+    drawMode = null;
+
+    // 地図指定時は自動ルート計算を走らせず、解禁エリア円を一時非表示でマップ表示
+    goToScreen(2, true);
+
     const pt = findPointById(targetId);
-    const label = pt && pt.name ? pt.name : '地点';
+    const label = pt && pt.name ? pt.name : (targetId === 'dest' ? '目的地' : (targetId === 'start' ? '出発地' : '経由地'));
+    const rectBtn = document.getElementById('btn-rect-erase');
+    if (rectBtn) rectBtn.style.display = 'none';
+    const cancelBtn = document.getElementById('btn-draw-cancel');
+    if (cancelBtn) cancelBtn.textContent = '中止';
     document.getElementById('draw-mode-text').textContent = `地図をタップして「${label}」の位置を指定`;
     document.getElementById('draw-banner').style.display = 'flex';
+
+    setTimeout(() => {
+      map.invalidateSize();
+      if (hasValidCoords(pt)) {
+        map.setView([pt.lat, pt.lng], Math.max(12, map.getZoom()));
+      } else if (hasValidCoords(state.start)) {
+        map.setView([state.start.lat, state.start.lng], 12);
+      } else {
+        map.setView(DEFAULT_CENTER, 12);
+      }
+    }, 70);
   }
 
   function addWaypointFromScreen1() {
     const idx = state.waypoints.length + 1;
-    const ratio = Math.min(0.8, 0.25 * idx);
-    const lat = Number((state.start.lat + (state.dest.lat - state.start.lat) * ratio).toFixed(6));
-    const lng = Number((state.start.lng + (state.dest.lng - state.start.lng) * ratio).toFixed(6));
-    const defaultName = `立ち寄りスポット ${idx}`;
+    let lat = DEFAULT_CENTER[0];
+    let lng = DEFAULT_CENTER[1];
+    if (hasValidCoords(state.start) && hasValidCoords(state.dest)) {
+      const ratio = Math.min(0.8, 0.25 * idx);
+      lat = Number((state.start.lat + (state.dest.lat - state.start.lat) * ratio).toFixed(6));
+      lng = Number((state.start.lng + (state.dest.lng - state.start.lng) * ratio).toFixed(6));
+    } else if (hasValidCoords(state.start)) {
+      lat = Number((state.start.lat + 0.005 * idx).toFixed(6));
+      lng = Number((state.start.lng + 0.005 * idx).toFixed(6));
+    }
     state.waypoints.push({
       id: 'wp_' + Date.now(),
       type: 'waypoint',
-      name: defaultName,
-      resolvedName: defaultName,
+      name: '',
+      resolvedName: '',
       lat,
       lng,
       radius: 1000,
@@ -430,7 +657,12 @@ window.App = (() => {
   function removeWaypoint(id) {
     state.waypoints = state.waypoints.filter(w => w.id !== id);
     renderScreen1Lists();
-    if (currentScreen !== 1) renderAllMapElements();
+    if (currentScreen === 2) {
+      drawCirclesAndMarkersOnly(getValidAllPoints());
+      markRouteNeedsRecalc({ checkConnections: true });
+    } else if (currentScreen === 3) {
+      renderAllMapElements();
+    }
     autoSaveLastRoute();
   }
 
@@ -507,12 +739,14 @@ window.App = (() => {
       type: 'dest',
       name: '',
       resolvedName: '',
-      lat: 36.8265,
-      lng: 137.3982,
+      lat: null,
+      lng: null,
       radius: 1000,
       connected: true,
       nearestMajorPoint: null
     };
+    isRouteDirty = false;
+    closeSearchDropdown();
     handRouteLayerGroup.clearLayers();
     renderScreen1Lists();
     setCurrentLocationAsStart(false);
@@ -641,12 +875,93 @@ window.App = (() => {
     }
   }
 
+  function updateScreen2ActionButton() {
+    const validPoints = getValidAllPoints();
+    const hasNg = validPoints.some(p => !p.connected);
+    const statusEl = document.getElementById('s2-status-text');
+    const startBtn = document.getElementById('btn-start-nav');
+    if (!statusEl || !startBtn) return;
+
+    const needsCalc = isRouteDirty || !state.autoRouteLatLngs || state.autoRouteLatLngs.length < 2;
+
+    if (isComputingRoute) {
+      startBtn.disabled = true;
+      startBtn.textContent = 'ルート計算中...';
+      startBtn.classList.add('needs-calc');
+      return;
+    }
+
+    if (hasNg) {
+      statusEl.style.color = '#dc2626';
+      statusEl.textContent = '⚠️ 赤い円をタップして主要道と繋げてください';
+      startBtn.disabled = true;
+      startBtn.textContent = needsCalc ? 'ルート計算' : 'ナビ開始';
+      startBtn.classList.toggle('needs-calc', needsCalc);
+      return;
+    }
+
+    if (needsCalc) {
+      statusEl.style.color = '#2563eb';
+      statusEl.textContent = '📝 変更あり：「ルート計算」で最新ルートを反映';
+      startBtn.disabled = false;
+      startBtn.textContent = 'ルート計算';
+      startBtn.classList.add('needs-calc');
+      return;
+    }
+
+    statusEl.style.color = '#16a34a';
+    statusEl.textContent = '✅ すべての解禁エリアが主要道と接続済み';
+    startBtn.disabled = false;
+    startBtn.textContent = 'ナビ開始';
+    startBtn.classList.remove('needs-calc');
+  }
+
+  async function checkCirclesConnectionOnly() {
+    const validPoints = getValidAllPoints();
+    const useHighways = Boolean(state.options && state.options.useHighways === true);
+    await Routing.checkAllPointsMajorConnection(validPoints, useHighways);
+    drawCirclesAndMarkersOnly(validPoints);
+    updateScreen2ActionButton();
+  }
+
+  function markRouteNeedsRecalc({ checkConnections = false } = {}) {
+    isRouteDirty = true;
+    clearComputedRouteCache();
+    const metricsEl = document.getElementById('s2-route-metrics');
+    if (metricsEl) metricsEl.textContent = '未計算（ルート計算を押してください）';
+    const engineEl = document.getElementById('s2-engine-badge');
+    if (engineEl) engineEl.textContent = '探索エンジン: 変更待ち';
+    updateScreen2ActionButton();
+    if (checkConnections) {
+      checkCirclesConnectionOnly();
+    }
+  }
+
+  async function handleScreen2PrimaryButton() {
+    if (isComputingRoute) return;
+    if (!hasValidCoords(state.start) || !hasValidCoords(state.dest)) {
+      alert('出発地と目的地を設定してください。');
+      goToScreen(1);
+      return;
+    }
+    const needsCalc = isRouteDirty || !state.autoRouteLatLngs || state.autoRouteLatLngs.length < 2;
+    if (needsCalc) {
+      shouldFitBoundsNextRender = false;
+      await renderAllMapElements();
+    } else {
+      await startNavigation();
+    }
+  }
+
   function drawCirclesAndMarkersOnly(allPoints) {
     circleLayerGroup.clearLayers();
     markerLayerGroup.clearLayers();
 
-    if (currentScreen === 2) {
-      allPoints.forEach(pt => {
+    const validPoints = (allPoints || []).filter(hasValidCoords);
+    const hideCircles = Boolean(pickMapTarget || addWpOnMapClick);
+
+    if (currentScreen === 2 && !hideCircles) {
+      validPoints.forEach(pt => {
         const color = pt.connected ? '#16a34a' : '#dc2626';
         const circle = L.circle([pt.lat, pt.lng], {
           radius: pt.radius,
@@ -662,7 +977,7 @@ window.App = (() => {
       });
     }
 
-    allPoints.forEach(pt => {
+    validPoints.forEach(pt => {
       let label = '経';
       let bg = '#2563eb';
       if (pt.type === 'start') { label = '出'; bg = '#111827'; }
@@ -675,7 +990,7 @@ window.App = (() => {
         iconAnchor: [15, 15]
       });
 
-      const marker = L.marker([pt.lat, pt.lng], { icon, draggable: currentScreen === 2 }).addTo(markerLayerGroup);
+      const marker = L.marker([pt.lat, pt.lng], { icon, draggable: currentScreen === 2 && !pickMapTarget }).addTo(markerLayerGroup);
       marker.on('dragend', (e) => {
         const pos = e.target.getLatLng();
         pt.lat = Number(pos.lat.toFixed(6));
@@ -686,8 +1001,8 @@ window.App = (() => {
           const titleEl = document.getElementById('radius-popup-title');
           if (titleEl) titleEl.textContent = pt.name;
         }
-        shouldFitBoundsNextRender = false;
-        renderAllMapElements();
+        drawCirclesAndMarkersOnly(getValidAllPoints());
+        markRouteNeedsRecalc({ checkConnections: true });
         autoSaveLastRoute();
       });
     });
@@ -708,7 +1023,6 @@ window.App = (() => {
       hr.segments = hr.segments.slice(0, -1);
       rebuildHandRouteFlattened(hr);
     } else {
-      // 3区間以上の連続チェーンの中間区間だけ削除された場合は前後を独立チェーンへ分割
       const leftChain = rebuildHandRouteFlattened({
         id: hr.id + '_a',
         segments: hr.segments.slice(0, segIdx)
@@ -721,11 +1035,14 @@ window.App = (() => {
       state.handRoutes.splice(hrIndex, 1, ...replacements);
     }
 
-    handRouteLayerGroup.clearLayers();
-    clearComputedRouteCache();
+    drawHandRoutesOnly();
     autoSaveLastRoute();
-    shouldFitBoundsNextRender = false;
-    renderAllMapElements();
+    if (currentScreen === 2) {
+      markRouteNeedsRecalc();
+    } else if (currentScreen === 3) {
+      shouldFitBoundsNextRender = false;
+      renderAllMapElements();
+    }
   }
 
   function drawHandRoutesOnly() {
@@ -737,7 +1054,7 @@ window.App = (() => {
         const mode = normalizeMode(seg.mode);
 
         if (mode === 'major_hwy') {
-          // 高速優先：青の自動ルートやモノクロ地図の文字・線路と明確に区別できる白フチ付きチャコールブラック
+          // 高速優先：青の自動ルートと区別しやすい白フチ付き水色線
           L.polyline(seg.latlngs, {
             pane: 'handRoutePane',
             color: '#ffffff',
@@ -749,7 +1066,7 @@ window.App = (() => {
           }).addTo(handRouteLayerGroup);
           L.polyline(seg.latlngs, {
             pane: 'handRoutePane',
-            color: '#111827',
+            color: '#06b6d4',
             weight: 7,
             opacity: 1.0,
             lineCap: 'round',
@@ -769,7 +1086,7 @@ window.App = (() => {
           }).addTo(handRouteLayerGroup);
         }
 
-        const hitColor = mode === 'major_hwy' ? '#111827' : (mode === 'major_no_hwy' ? '#f97316' : '#16a34a');
+        const hitColor = mode === 'major_hwy' ? '#06b6d4' : (mode === 'major_no_hwy' ? '#f97316' : '#16a34a');
         const hitPoly = L.polyline(seg.latlngs, {
           pane: 'handRoutePane',
           color: hitColor,
@@ -813,9 +1130,15 @@ window.App = (() => {
   }
 
   async function renderAllMapElements() {
-    const allPoints = [state.start, ...state.waypoints, state.dest].filter(Boolean);
+    const allPoints = getValidAllPoints();
     drawCirclesAndMarkersOnly(allPoints);
     drawHandRoutesOnly();
+
+    if (!hasValidCoords(state.start) || !hasValidCoords(state.dest)) {
+      isRouteDirty = true;
+      updateScreen2ActionButton();
+      return;
+    }
 
     const spinner = document.getElementById('routing-spinner');
     if (spinner) {
@@ -823,6 +1146,7 @@ window.App = (() => {
       spinner.style.display = 'block';
     }
     isComputingRoute = true;
+    updateScreen2ActionButton();
 
     try {
       const useHighways = Boolean(state.options && state.options.useHighways === true);
@@ -836,6 +1160,7 @@ window.App = (() => {
       state.distanceKm = routeRes.distanceKm;
       state.durationMin = routeRes.durationMin;
       state.engineLabel = routeRes.engineLabel;
+      isRouteDirty = false;
 
       redrawRoutePolylineOnly();
       Nav.setRouteData(state.autoRouteLatLngs, state.routeMeta, state.routeSteps);
@@ -850,18 +1175,7 @@ window.App = (() => {
       if (spinner) spinner.style.display = 'none';
     }
 
-    const hasNg = allPoints.some(p => !p.connected);
-    const statusEl = document.getElementById('s2-status-text');
-    const startBtn = document.getElementById('btn-start-nav');
-    if (hasNg) {
-      statusEl.style.color = '#dc2626';
-      statusEl.textContent = '⚠️ 赤い円をタップして主要道と繋げてください';
-      startBtn.disabled = true;
-    } else {
-      statusEl.style.color = '#16a34a';
-      statusEl.textContent = '✅ すべての解禁エリアが主要道と接続済み';
-      startBtn.disabled = false;
-    }
+    updateScreen2ActionButton();
     document.getElementById('s2-route-metrics').textContent = `距離 ${state.distanceKm} km ／ 約 ${state.durationMin}分`;
     document.getElementById('s2-engine-badge').textContent = `探索エンジン: ${state.engineLabel}`;
     document.getElementById('s3-remain').textContent = `${state.distanceKm}km`;
@@ -874,6 +1188,8 @@ window.App = (() => {
     const btn = document.getElementById('btn-s2-add-wp');
     btn.classList.toggle('active-target', addWpOnMapClick);
     btn.textContent = addWpOnMapClick ? '📍 地図をタップで追加' : '＋ 経由地';
+    // 経由地タップ待ち中は解禁エリア円を一時非表示、解除時に再表示
+    drawCirclesAndMarkersOnly(getValidAllPoints());
   }
 
   map.on('click', (e) => {
@@ -887,11 +1203,17 @@ window.App = (() => {
         pt.name = formatCoordLabel(pt.lat, pt.lng);
         pt.resolvedName = pt.name;
       }
+      const returnToScreen1 = pickOriginScreen === 1;
       pickMapTarget = null;
       document.getElementById('draw-banner').style.display = 'none';
-      shouldFitBoundsNextRender = false;
-      renderAllMapElements();
       autoSaveLastRoute();
+
+      if (returnToScreen1) {
+        goToScreen(1);
+      } else {
+        drawCirclesAndMarkersOnly(getValidAllPoints());
+        markRouteNeedsRecalc({ checkConnections: true });
+      }
       return;
     }
 
@@ -909,8 +1231,7 @@ window.App = (() => {
         nearestMajorPoint: null
       });
       toggleMapWaypointClick();
-      shouldFitBoundsNextRender = false;
-      renderAllMapElements();
+      markRouteNeedsRecalc({ checkConnections: true });
       autoSaveLastRoute();
       return;
     }
@@ -950,10 +1271,15 @@ window.App = (() => {
     navAddWpOnMapClick = true;
     pickMapTarget = null;
     addWpOnMapClick = false;
+    isRectEraseMode = false;
     if (window.Nav && window.Nav.setTempNorthUp) {
       window.Nav.setTempNorthUp(true);
     }
 
+    const rectBtn = document.getElementById('btn-rect-erase');
+    if (rectBtn) rectBtn.style.display = 'none';
+    const cancelBtn = document.getElementById('btn-draw-cancel');
+    if (cancelBtn) cancelBtn.textContent = '中止';
     document.getElementById('draw-mode-text').textContent = '地図をタップして前方の経由地を指定';
     document.getElementById('draw-banner').style.display = 'flex';
   }
@@ -988,13 +1314,12 @@ window.App = (() => {
     pt.radius = Number(val);
     document.getElementById('radius-val-label').textContent = `${(pt.radius / 1000).toFixed(1)} km`;
 
-    const allPoints = [state.start, ...state.waypoints, state.dest].filter(Boolean);
-    drawCirclesAndMarkersOnly(allPoints);
+    drawCirclesAndMarkersOnly(getValidAllPoints());
 
+    // スライダー操作時は本ルート計算を行わず、主要道接続判定（赤／緑）のみ更新
     if (sliderDebounceTimer) clearTimeout(sliderDebounceTimer);
     sliderDebounceTimer = setTimeout(async () => {
-      shouldFitBoundsNextRender = false;
-      await renderAllMapElements();
+      await checkCirclesConnectionOnly();
       if (selectedCirclePointId === pt.id) {
         const statusEl = document.getElementById('radius-popup-status');
         statusEl.className = 'status-pill ' + (pt.connected ? 'ok' : 'ng');
@@ -1027,10 +1352,11 @@ window.App = (() => {
     if (!confirm(`登録済みの手書き経由ルート（${segCount}区間）をすべて削除しますか？`)) return;
     state.handRoutes = [];
     handRouteLayerGroup.clearLayers();
-    clearComputedRouteCache();
     closeDrawModeModal();
     autoSaveLastRoute();
-    if (currentScreen !== 1) {
+    if (currentScreen === 2) {
+      markRouteNeedsRecalc();
+    } else if (currentScreen === 3) {
       shouldFitBoundsNextRender = false;
       renderAllMapElements();
     }
@@ -1058,8 +1384,33 @@ window.App = (() => {
     }
   }
 
+  function updateDrawBannerState() {
+    const modeTextEl = document.getElementById('draw-mode-text');
+    const rectBtn = document.getElementById('btn-rect-erase');
+    const cancelBtn = document.getElementById('btn-draw-cancel');
+    if (rectBtn) {
+      rectBtn.style.display = drawMode ? 'inline-block' : 'none';
+      rectBtn.classList.toggle('active', isRectEraseMode);
+    }
+    if (cancelBtn) {
+      cancelBtn.textContent = drawMode ? '完了' : '中止';
+    }
+    if (!modeTextEl) return;
+    if (isRectEraseMode) {
+      modeTextEl.textContent = '【範囲修正】消したい部分を四角で囲む';
+      return;
+    }
+    if (drawMode) {
+      const mLabel = getHandModeLabel(drawMode);
+      modeTextEl.textContent = `【${mLabel}】指でなぞって離す`;
+    }
+  }
+
   function startDrawCanvas(mode) {
     drawMode = normalizeMode(mode);
+    isRectEraseMode = false;
+    rectStartPx = null;
+    rectEndPx = null;
     rawPixelPoints = [];
     map.dragging.disable();
     map.touchZoom.disable();
@@ -1074,22 +1425,33 @@ window.App = (() => {
     canvas.height = stage.clientHeight;
     canvas.style.display = 'block';
 
-    const bannerLabel =
-      drawMode === 'major_hwy'
-        ? '【主要道路・高速優先】指でなぞって離す'
-        : drawMode === 'major_no_hwy'
-          ? '【主要道路・高速禁止】指でなぞって離す'
-          : '【解禁モード】指でなぞって離す';
-    document.getElementById('draw-mode-text').textContent = bannerLabel;
+    updateDrawBannerState();
     document.getElementById('draw-banner').style.display = 'flex';
   }
 
-  function cancelInteractiveMode() {
+  function toggleRectEraseMode() {
+    if (!drawMode) return;
+    isRectEraseMode = !isRectEraseMode;
+    isDrawing = false;
+    rawPixelPoints = [];
+    rectStartPx = null;
+    rectEndPx = null;
+    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+    updateDrawBannerState();
+  }
+
+  function cancelInteractiveMode(allowReturnToScreen1 = true) {
+    const wasPickFromScreen1 = allowReturnToScreen1 && Boolean(pickMapTarget && pickOriginScreen === 1);
+    const wasPickOrAdd = Boolean(pickMapTarget || addWpOnMapClick);
+
     pickMapTarget = null;
     navAddWpOnMapClick = false;
     drawMode = null;
+    isRectEraseMode = false;
     isDrawing = false;
     rawPixelPoints = [];
+    rectStartPx = null;
+    rectEndPx = null;
     map.dragging.enable();
     map.touchZoom.enable();
     const canvas = document.getElementById('draw-canvas');
@@ -1098,10 +1460,21 @@ window.App = (() => {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       canvas.style.display = 'none';
     }
+    const rectBtn = document.getElementById('btn-rect-erase');
+    if (rectBtn) {
+      rectBtn.style.display = 'none';
+      rectBtn.classList.remove('active');
+    }
     const banner = document.getElementById('draw-banner');
     if (banner) banner.style.display = 'none';
     if (currentScreen === 3 && window.Nav && window.Nav.setTempNorthUp) {
       window.Nav.setTempNorthUp(false);
+    }
+
+    if (wasPickFromScreen1) {
+      goToScreen(1);
+    } else if (wasPickOrAdd && currentScreen === 2) {
+      drawCirclesAndMarkersOnly(getValidAllPoints());
     }
   }
 
@@ -1110,38 +1483,85 @@ window.App = (() => {
 
   function getTouchPos(e) {
     const rect = drawCanvas.getBoundingClientRect();
-    const touch = e.touches && e.touches[0] ? e.touches[0] : e;
+    const touch = (e.touches && e.touches[0]) || (e.changedTouches && e.changedTouches[0]) || e;
     return { x: touch.clientX - rect.left, y: touch.clientY - rect.top };
+  }
+
+  function drawRectPreview() {
+    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+    if (!rectStartPx || !rectEndPx) return;
+    const x = Math.min(rectStartPx.x, rectEndPx.x);
+    const y = Math.min(rectStartPx.y, rectEndPx.y);
+    const w = Math.abs(rectEndPx.x - rectStartPx.x);
+    const h = Math.abs(rectEndPx.y - rectStartPx.y);
+    drawCtx.save();
+    drawCtx.fillStyle = 'rgba(220, 38, 38, 0.22)';
+    drawCtx.strokeStyle = '#dc2626';
+    drawCtx.lineWidth = 2.5;
+    drawCtx.setLineDash([6, 4]);
+    drawCtx.fillRect(x, y, w, h);
+    drawCtx.strokeRect(x, y, w, h);
+    drawCtx.restore();
   }
 
   drawCanvas.addEventListener('touchstart', (e) => {
     if (!drawMode) return;
     e.preventDefault();
     isDrawing = true;
-    rawPixelPoints = [getTouchPos(e)];
+    const pos = getTouchPos(e);
+    if (isRectEraseMode) {
+      rectStartPx = pos;
+      rectEndPx = pos;
+      drawRectPreview();
+    } else {
+      rawPixelPoints = [pos];
+    }
   }, { passive: false });
 
   drawCanvas.addEventListener('touchmove', (e) => {
     if (!isDrawing) return;
     e.preventDefault();
-    rawPixelPoints.push(getTouchPos(e));
-    redrawTempStroke();
+    const pos = getTouchPos(e);
+    if (isRectEraseMode) {
+      rectEndPx = pos;
+      drawRectPreview();
+    } else {
+      rawPixelPoints.push(pos);
+      redrawTempStroke();
+    }
   }, { passive: false });
 
   drawCanvas.addEventListener('touchcancel', () => {
-    cancelInteractiveMode();
+    isDrawing = false;
+    rawPixelPoints = [];
+    rectStartPx = null;
+    rectEndPx = null;
+    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
   });
 
   drawCanvas.addEventListener('mousedown', (e) => {
     if (!drawMode) return;
     isDrawing = true;
-    rawPixelPoints = [getTouchPos(e)];
+    const pos = getTouchPos(e);
+    if (isRectEraseMode) {
+      rectStartPx = pos;
+      rectEndPx = pos;
+      drawRectPreview();
+    } else {
+      rawPixelPoints = [pos];
+    }
   });
 
   drawCanvas.addEventListener('mousemove', (e) => {
     if (!isDrawing) return;
-    rawPixelPoints.push(getTouchPos(e));
-    redrawTempStroke();
+    const pos = getTouchPos(e);
+    if (isRectEraseMode) {
+      rectEndPx = pos;
+      drawRectPreview();
+    } else {
+      rawPixelPoints.push(pos);
+      redrawTempStroke();
+    }
   });
 
   function redrawTempStroke() {
@@ -1165,7 +1585,7 @@ window.App = (() => {
       drawCtx.strokeStyle = '#ffffff';
       drawCtx.lineWidth = 11;
       strokePath();
-      drawCtx.strokeStyle = '#111827';
+      drawCtx.strokeStyle = '#06b6d4';
       drawCtx.lineWidth = 6.5;
       strokePath();
     } else {
@@ -1524,13 +1944,272 @@ window.App = (() => {
     }
   }
 
+  // --- 四角エリアによる手書きルート部分削除・分断・主要道自動再接続 ---
+  function isPointInBBox(pt, bbox) {
+    return pt[0] >= bbox.minLat && pt[0] <= bbox.maxLat && pt[1] >= bbox.minLng && pt[1] <= bbox.maxLng;
+  }
+
+  function segmentIntersectsBBox(a, b, bbox) {
+    if (isPointInBBox(a, bbox) || isPointInBBox(b, bbox)) return true;
+    let t0 = 0;
+    let t1 = 1;
+    const dx = b[1] - a[1];
+    const dy = b[0] - a[0];
+    const checks = [
+      [-dx, a[1] - bbox.minLng],
+      [dx, bbox.maxLng - a[1]],
+      [-dy, a[0] - bbox.minLat],
+      [dy, bbox.maxLat - a[0]]
+    ];
+    for (const [p, q] of checks) {
+      if (Math.abs(p) < 1e-12) {
+        if (q < 0) return false;
+      } else {
+        const r = q / p;
+        if (p < 0) {
+          if (r > t1) return false;
+          if (r > t0) t0 = r;
+        } else {
+          if (r < t0) return false;
+          if (r < t1) t1 = r;
+        }
+      }
+    }
+    return t0 <= t1;
+  }
+
+  function getTangentAtEnd(pts, fromEnd = true) {
+    if (!pts || pts.length < 2) return null;
+    if (fromEnd) {
+      let idx = pts.length - 2;
+      while (idx > 0 && Routing.haversineMeters(pts[idx][0], pts[idx][1], pts[pts.length - 1][0], pts[pts.length - 1][1]) < 80) {
+        idx--;
+      }
+      return Routing.bearingDeg(pts[idx][0], pts[idx][1], pts[pts.length - 1][0], pts[pts.length - 1][1]);
+    }
+    let idx = 1;
+    while (idx < pts.length - 1 && Routing.haversineMeters(pts[0][0], pts[0][1], pts[idx][0], pts[idx][1]) < 80) {
+      idx++;
+    }
+    return Routing.bearingDeg(pts[0][0], pts[0][1], pts[idx][0], pts[idx][1]);
+  }
+
+  async function applyRectEraseToHandRoutes(bbox, zoom) {
+    normalizeAllHandRoutes();
+    if (state.handRoutes.length === 0) return false;
+
+    const useHighways = Boolean(state.options && state.options.useHighways === true);
+    let anyModified = false;
+    const nextHandRoutes = [];
+
+    for (const hr of state.handRoutes) {
+      const nextSegs = [];
+      let prevSegTrimmedEnd = false;
+
+      for (const seg of (hr.segments || [])) {
+        const pts = seg.latlngs || [];
+        if (pts.length < 2) continue;
+
+        const inside = pts.map(p => isPointInBBox(p, bbox));
+        let touchesBox = inside.some(Boolean);
+        let firstCrossEdge = -1;
+        let lastCrossEdge = -1;
+
+        for (let i = 0; i < pts.length - 1; i++) {
+          if (segmentIntersectsBBox(pts[i], pts[i + 1], bbox)) {
+            touchesBox = true;
+            if (firstCrossEdge === -1) firstCrossEdge = i;
+            lastCrossEdge = i;
+          }
+        }
+
+        if (!touchesBox) {
+          nextSegs.push(seg);
+          prevSegTrimmedEnd = false;
+          continue;
+        }
+
+        anyModified = true;
+        const allInside = inside.every(Boolean);
+        if (allInside) {
+          // 3. 区間全体が四角内 -> 削除
+          prevSegTrimmedEnd = false;
+          continue;
+        }
+
+        const startIn = inside[0];
+        const endIn = inside[pts.length - 1];
+
+        if (startIn && endIn) {
+          // 両端とも四角内の場合は区間削除
+          prevSegTrimmedEnd = false;
+          continue;
+        }
+
+        if (startIn && !endIn) {
+          // 2. 始点側が四角内 -> 先端部分を単純カット
+          let firstOutIdx = 0;
+          while (firstOutIdx < pts.length && inside[firstOutIdx]) firstOutIdx++;
+          const remaining = cleanPolylineCoords(pts.slice(firstOutIdx), 1.5);
+          if (remaining.length >= 2) {
+            // 直前のセグメントも末尾がカットされていて接続していた場合は橋渡し
+            if (prevSegTrimmedEnd && nextSegs.length > 0) {
+              const prevS = nextSegs[nextSegs.length - 1];
+              const bridge = await buildBridgeSegmentIfNeeded(
+                prevS.latlngs[prevS.latlngs.length - 1],
+                remaining[0],
+                prevS.mode,
+                seg.mode,
+                seg.mode
+              );
+              if (bridge) nextSegs.push(bridge);
+            }
+            nextSegs.push({ id: seg.id, mode: seg.mode, latlngs: remaining });
+          }
+          prevSegTrimmedEnd = false;
+          continue;
+        }
+
+        if (!startIn && endIn) {
+          // 2. 終点側が四角内 -> 終端部分を単純カット
+          let lastOutIdx = pts.length - 1;
+          while (lastOutIdx >= 0 && inside[lastOutIdx]) lastOutIdx--;
+          const remaining = cleanPolylineCoords(pts.slice(0, lastOutIdx + 1), 1.5);
+          if (remaining.length >= 2) {
+            nextSegs.push({ id: seg.id, mode: seg.mode, latlngs: remaining });
+            prevSegTrimmedEnd = true;
+          } else {
+            prevSegTrimmedEnd = false;
+          }
+          continue;
+        }
+
+        // 1. 区間の中間だけが四角内（始点・終点ともに四角外）-> 分断して主要道へ再吸着・滑らか再接続
+        let firstInIdx = inside.findIndex(Boolean);
+        let lastInIdx = -1;
+        for (let i = inside.length - 1; i >= 0; i--) {
+          if (inside[i]) {
+            lastInIdx = i;
+            break;
+          }
+        }
+
+        let beforePts;
+        let afterPts;
+        if (firstInIdx !== -1 && lastInIdx !== -1) {
+          beforePts = pts.slice(0, firstInIdx);
+          afterPts = pts.slice(lastInIdx + 1);
+        } else {
+          // 頂点はすべて外だが直線エッジが四角を貫通した場合
+          beforePts = pts.slice(0, firstCrossEdge + 1);
+          afterPts = pts.slice(lastCrossEdge + 1);
+        }
+
+        if (beforePts.length === 0 || afterPts.length === 0) {
+          prevSegTrimmedEnd = false;
+          continue;
+        }
+
+        const entryPt = beforePts[beforePts.length - 1];
+        const exitPt = afterPts[0];
+        const entryBearing = getTangentAtEnd(beforePts, true);
+        const exitBearing = getTangentAtEnd(afterPts, false);
+
+        const reconnected = await Routing.reconnectSplitSegment(
+          entryPt,
+          exitPt,
+          entryBearing,
+          exitBearing,
+          seg.mode,
+          useHighways,
+          zoom
+        );
+
+        const stitched = cleanPolylineCoords([
+          ...beforePts,
+          ...(Array.isArray(reconnected) ? reconnected : [entryPt, exitPt]),
+          ...afterPts
+        ], 1.5);
+
+        if (stitched.length >= 2) {
+          nextSegs.push({ id: seg.id, mode: seg.mode, latlngs: stitched });
+        }
+        prevSegTrimmedEnd = false;
+      }
+
+      if (nextSegs.length > 0) {
+        const rebuilt = rebuildHandRouteFlattened({ id: hr.id, segments: nextSegs });
+        if (rebuilt) nextHandRoutes.push(rebuilt);
+      }
+    }
+
+    if (anyModified) {
+      state.handRoutes = nextHandRoutes;
+    }
+    return anyModified;
+  }
+
+  async function finishRectErase() {
+    if (!isDrawing || !isRectEraseMode) return;
+    isDrawing = false;
+    const p1 = rectStartPx;
+    const p2 = rectEndPx;
+    const currentZoom = map.getZoom();
+    rectStartPx = null;
+    rectEndPx = null;
+    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+
+    if (!p1 || !p2 || Math.hypot(p2.x - p1.x, p2.y - p1.y) < 12) return;
+
+    const ll1 = map.containerPointToLatLng([Math.min(p1.x, p2.x), Math.min(p1.y, p2.y)]);
+    const ll2 = map.containerPointToLatLng([Math.max(p1.x, p2.x), Math.max(p1.y, p2.y)]);
+    const bbox = {
+      minLat: Math.min(ll1.lat, ll2.lat),
+      maxLat: Math.max(ll1.lat, ll2.lat),
+      minLng: Math.min(ll1.lng, ll2.lng),
+      maxLng: Math.max(ll1.lng, ll2.lng)
+    };
+
+    const spinner = document.getElementById('routing-spinner');
+    if (spinner) {
+      spinner.textContent = '⏳ 選択範囲を修正・主要道へ再接続中...';
+      spinner.style.display = 'block';
+    }
+
+    try {
+      const modified = await applyRectEraseToHandRoutes(bbox, currentZoom);
+      if (modified) {
+        drawHandRoutesOnly();
+        autoSaveLastRoute();
+        if (currentScreen === 2) {
+          markRouteNeedsRecalc();
+        } else if (currentScreen === 3) {
+          shouldFitBoundsNextRender = false;
+          await renderAllMapElements();
+        }
+      }
+    } finally {
+      if (spinner) spinner.style.display = 'none';
+    }
+  }
+
   async function finishStroke() {
     if (!isDrawing) return;
+    if (isRectEraseMode) {
+      await finishRectErase();
+      return;
+    }
     isDrawing = false;
     const modeUsed = normalizeMode(drawMode);
     const pointsCopy = [...rawPixelPoints];
     const currentZoom = map.getZoom();
-    cancelInteractiveMode();
+    rawPixelPoints = [];
+    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+
+    // 画面③（ナビ走行中）では即座に描画モードを終了してリルート、画面②ではバナー維持（続けて描画・範囲修正可）
+    if (currentScreen === 3) {
+      cancelInteractiveMode(false);
+    }
 
     if (pointsCopy.length < 4) return;
 
@@ -1576,10 +2255,17 @@ window.App = (() => {
       }
 
       await mergeOrReplaceHandRoute(modeUsed, rawLatLngs, matchRes.latlngs, currentZoom);
-
-      shouldFitBoundsNextRender = false;
-      await renderAllMapElements();
+      drawHandRoutesOnly();
       autoSaveLastRoute();
+
+      if (currentScreen === 2) {
+        // 画面②では本計算せず「未計算（ルート計算ボタン）」状態へ切り替え、バナーを維持して続けて範囲修正・追加可能にする
+        markRouteNeedsRecalc();
+        updateDrawBannerState();
+      } else {
+        shouldFitBoundsNextRender = false;
+        await renderAllMapElements();
+      }
     } finally {
       if (spinner) spinner.style.display = 'none';
     }
@@ -1731,16 +2417,26 @@ window.App = (() => {
   document.getElementById('input-start-name').addEventListener('change', (e) => {
     state.start.name = e.target.value;
     autoSaveLastRoute();
+    triggerInlinePlaceSearch('start', e.target.value);
   });
   document.getElementById('input-start-name').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') confirmAndGoToScreen2();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      state.start.name = e.target.value;
+      triggerInlinePlaceSearch('start', e.target.value);
+    }
   });
   document.getElementById('input-dest-name').addEventListener('change', (e) => {
     state.dest.name = e.target.value;
     autoSaveLastRoute();
+    triggerInlinePlaceSearch('dest', e.target.value);
   });
   document.getElementById('input-dest-name').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') confirmAndGoToScreen2();
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      state.dest.name = e.target.value;
+      triggerInlinePlaceSearch('dest', e.target.value);
+    }
   });
 
   renderScreen1Lists();
@@ -1749,6 +2445,8 @@ window.App = (() => {
   return {
     goToScreen,
     confirmAndGoToScreen2,
+    handleScreen2PrimaryButton,
+    closeSearchDropdown,
     openExternalUrl,
     restoreLastRoute,
     handleMemorySlotTap,
@@ -1771,6 +2469,7 @@ window.App = (() => {
     clearAllHandRoutes,
     closeDrawModeModal,
     confirmStartDraw,
+    toggleRectEraseMode,
     cancelInteractiveMode,
     openGoogleMapsTraffic,
     handleTomTomButton,
