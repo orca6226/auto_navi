@@ -19,7 +19,7 @@ window.Routing = (() => {
   // 手書き吸着・マップマッチング調整用定数
   const OVERPASS_SNAP_TIMEOUT_MS = 4000;
   const OVERPASS_SNAP_MAX_ATTEMPTS = 2;
-  const MAX_ONEWAY_SNAP_ANGLE_DEG = 70;
+  const MAX_ONEWAY_SNAP_ANGLE_DEG = 88;
   const TRACE_ROUTE_URL = 'https://valhalla1.openstreetmap.de/trace_route';
   const TRACE_ROUTE_TIMEOUT_MS = 8000;
   const TRACE_ROUTE_MAX_POINTS = 90;
@@ -691,7 +691,8 @@ window.Routing = (() => {
     freeMode = false,
     minRoadClass = null,
     zoom = 12,
-    alreadyFiltered = false
+    alreadyFiltered = false,
+    icBridgeTollHint = false
   ) {
     const cleanPoints = alreadyFiltered
       ? pointsLatLng
@@ -712,12 +713,16 @@ window.Routing = (() => {
       return loc;
     });
 
+    const tollOpts = useHighways
+      ? { use_highways: 0.95, use_tolls: 0.90, toll_booth_penalty: 0, toll_booth_cost: 0 }
+      : icBridgeTollHint
+        ? { use_highways: 0.80, use_tolls: 0.05, toll_booth_penalty: 150, toll_booth_cost: 60 }
+        : { use_highways: 0.80, use_tolls: 0.0, toll_booth_penalty: 3000, toll_booth_cost: 600 };
+
     const autoOpts = {
-      use_highways: useHighways ? 0.95 : 0.15,
-      use_tolls: useHighways ? 0.85 : 0.0,
-      use_roads: freeMode ? 0.5 : 0.05,
+      ...tollOpts,
       use_tracks: 0.0,
-      use_living_streets: 0.0,
+      use_living_streets: freeMode ? 0.4 : 0.0,
       exclude_unpaved: freeMode ? 0 : 1,
       service_penalty: freeMode ? 300 : 2500,
       service_factor: freeMode ? 3.0 : 12.0,
@@ -753,7 +758,7 @@ window.Routing = (() => {
         const errBody = await res.text().catch(() => '');
         if (res.status === 400) {
           if (minRoadClass) {
-            return await routeViaValhalla(cleanPoints, useHighways, freeMode, null, zoom, true);
+            return await routeViaValhalla(cleanPoints, useHighways, freeMode, null, zoom, true, icBridgeTollHint);
           }
           if (cleanPoints.length > 8) {
             const sparser = [cleanPoints[0]];
@@ -763,7 +768,7 @@ window.Routing = (() => {
             }
             sparser.push(cleanPoints[cleanPoints.length - 1]);
             if (sparser.length < cleanPoints.length && sparser.length >= 2) {
-              return await routeViaValhalla(sparser, useHighways, freeMode, null, Math.max(6, zoom - 2), true);
+              return await routeViaValhalla(sparser, useHighways, freeMode, null, Math.max(6, zoom - 2), true, icBridgeTollHint);
             }
           }
         }
@@ -966,28 +971,38 @@ window.Routing = (() => {
 
     const legSpecs = [];
     let cursorPt = sequence[0].latlng;
+    let prevHandLastMode = null;
 
     for (let i = 1; i < sequence.length; i++) {
       const target = sequence[i];
       const targetPt = target.type === 'hand' ? target.latlngs[0] : target.latlng;
       const straightM = haversineMeters(cursorPt[0], cursorPt[1], targetPt[0], targetPt[1]);
 
+      const fromIsHwy = prevHandLastMode === 'major_hwy';
+      const toIsHwy = target.type === 'hand' && target.firstMode === 'major_hwy';
+      const icBridgeTollHint = fromIsHwy || toIsHwy;
+
       legSpecs.push({
         fromPt: cursorPt,
         toPt: targetPt,
         needsRouting: straightM > 25,
+        icBridgeTollHint,
         handTarget: target.type === 'hand' ? target : null
       });
 
-      cursorPt = target.type === 'hand'
-        ? target.latlngs[target.latlngs.length - 1]
-        : target.latlng;
+      if (target.type === 'hand') {
+        cursorPt = target.latlngs[target.latlngs.length - 1];
+        prevHandLastMode = target.lastMode;
+      } else {
+        cursorPt = target.latlng;
+        prevHandLastMode = null;
+      }
     }
 
     const legResults = await Promise.all(
       legSpecs.map(spec =>
         spec.needsRouting
-          ? computeSingleLeg(spec.fromPt, spec.toPt, useHighways, false)
+          ? computeSingleLeg(spec.fromPt, spec.toPt, useHighways, false, spec.icBridgeTollHint)
           : Promise.resolve(null)
       )
     );
@@ -1064,9 +1079,9 @@ window.Routing = (() => {
     };
   }
 
-  async function computeSingleLeg(fromPt, toPt, useHighways, freeMode) {
+  async function computeSingleLeg(fromPt, toPt, useHighways, freeMode, icBridgeTollHint = false) {
     try {
-      return await routeViaValhalla([fromPt, toPt], useHighways, freeMode, null, 8);
+      return await routeViaValhalla([fromPt, toPt], useHighways, freeMode, null, 8, false, icBridgeTollHint);
     } catch (e) {
       console.warn('[Routing] Valhalla failed, falling back to OSRM:', e.message);
     }
@@ -1093,16 +1108,17 @@ window.Routing = (() => {
   // --- 道路ランク重み付け＋上下線分離（一方通行）進行方向判定によるアンカー吸着 ---
   function computeWeightedSnapCost(distM, hw, mode) {
     if (mode === 'major_no_hwy') {
-      // 国道優先しつつ県道へのワープを抑えるため固定ペナルティを緩和、高速(motorway)は対象外
+      // 国道バイパス・無料自専道を優先しつつ県道もなぞれば拾えるバランス（有料 toll=yes と motorway_link は呼び出し側で除外）
       switch (hw) {
-        case 'trunk':          return distM * 0.72;
-        case 'trunk_link':     return distM * 0.85 + 20;
-        case 'primary':        return distM * 0.85;
-        case 'primary_link':   return distM * 0.95 + 30;
-        case 'secondary':      return distM * 1.15 + 45;
-        case 'secondary_link': return distM * 1.25 + 60;
-        case 'tertiary':       return distM * 1.45 + 110;
-        case 'tertiary_link':  return distM * 1.60 + 125;
+        case 'motorway':       return distM * 0.55;
+        case 'trunk':          return distM * 0.55;
+        case 'trunk_link':     return distM * 0.72 + 25;
+        case 'primary':        return distM * 0.72 + 10;
+        case 'primary_link':   return distM * 0.85 + 35;
+        case 'secondary':      return distM * 1.35 + 110;
+        case 'secondary_link': return distM * 1.50 + 130;
+        case 'tertiary':       return distM * 2.10 + 240;
+        case 'tertiary_link':  return distM * 2.30 + 260;
         default:               return Infinity;
       }
     }
@@ -1146,7 +1162,7 @@ window.Routing = (() => {
 
     const snapRegex =
       mode === 'major_no_hwy'
-        ? MAJOR_HIGHWAYS_NO_HWY
+        ? `motorway|${MAJOR_HIGHWAYS_NO_HWY}`
         : mode === 'major_hwy'
           ? 'motorway|trunk|trunk_link|primary|primary_link|secondary|secondary_link'
           : FREE_HIGHWAYS_WITH_HWY;
@@ -1193,7 +1209,7 @@ window.Routing = (() => {
       for (const w of ways) {
         const tags = w.tags || {};
         const hw = tags.highway;
-        if (mode === 'major_no_hwy' && (hw === 'motorway' || hw === 'motorway_link')) continue;
+        if (mode === 'major_no_hwy' && (hw === 'motorway_link' || tags.toll === 'yes')) continue;
         if (mode === 'major_hwy' && hw === 'motorway_link') continue;
 
         const oneway = tags.oneway;
@@ -1271,6 +1287,22 @@ window.Routing = (() => {
       }
     }
 
+    // 補強点（isFiller）のジグザグ防止ガード：始点・終点が高ランク幹線なら低ランク／未吸着へ落ちた補強点を除外
+    if ((mode === 'major_no_hwy' || mode === 'major_hwy') && snapped.length >= 3) {
+      const HIGH_RANK = new Set(['motorway', 'trunk', 'primary']);
+      const first = snapped[0];
+      const last = snapped[snapped.length - 1];
+      if (first.snapped && last.snapped && HIGH_RANK.has(first.highway) && HIGH_RANK.has(last.highway)) {
+        const filtered = snapped.filter((pt, idx) => {
+          if (idx === 0 || idx === snapped.length - 1 || !pt.isFiller) return true;
+          return pt.snapped && HIGH_RANK.has(pt.highway);
+        });
+        if (filtered.length >= 2) {
+          return { snappedAnchors: filtered, matchedRoadCount: snappedCount };
+        }
+      }
+    }
+
     return { snappedAnchors: snapped, matchedRoadCount: snappedCount };
   }
 
@@ -1288,7 +1320,7 @@ window.Routing = (() => {
       }
       if (useStrictSearchFilter) {
         if (mode === 'major_no_hwy') {
-          loc.search_filter = { max_road_class: 'trunk', min_road_class: 'tertiary' };
+          loc.search_filter = { min_road_class: 'tertiary' };
         } else if (mode === 'major_hwy') {
           loc.search_filter = { max_road_class: 'motorway', min_road_class: 'secondary' };
         }
@@ -1301,7 +1333,8 @@ window.Routing = (() => {
       autoOpts = {
         use_highways: 1.0,
         use_tolls: 1.0,
-        use_roads: 0.05,
+        toll_booth_penalty: 0,
+        toll_booth_cost: 0,
         use_tracks: 0.0,
         use_living_streets: 0.0,
         exclude_unpaved: 1,
@@ -1313,9 +1346,10 @@ window.Routing = (() => {
       };
     } else if (mode === 'major_no_hwy') {
       autoOpts = {
-        use_highways: 0.10,
+        use_highways: 0.80,
         use_tolls: 0.0,
-        use_roads: 0.05,
+        toll_booth_penalty: 3000,
+        toll_booth_cost: 600,
         use_tracks: 0.0,
         use_living_streets: 0.0,
         exclude_unpaved: 1,
@@ -1327,9 +1361,9 @@ window.Routing = (() => {
       };
     } else {
       autoOpts = {
-        use_highways: baseUseHighways ? 0.5 : 0.1,
-        use_tolls: baseUseHighways ? 0.5 : 0.0,
-        use_roads: 0.85,
+        use_highways: 0.50,
+        use_tolls: baseUseHighways ? 0.50 : 0.0,
+        toll_booth_penalty: baseUseHighways ? 0 : 1500,
         use_tracks: 0.0,
         use_living_streets: 0.4,
         exclude_unpaved: 0,
