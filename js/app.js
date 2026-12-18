@@ -100,7 +100,7 @@ window.App = (() => {
 
   function getHandModeLabel(mode) {
     const m = normalizeMode(mode);
-    if (m === 'major_hwy') return '主要道路・高速優先';
+    if (m === 'major_hwy') return '高速限定';
     if (m === 'unlock') return '解禁モード';
     return '主要道路・高速禁止';
   }
@@ -2277,7 +2277,7 @@ window.App = (() => {
     if (spinner) {
       spinner.textContent =
         modeUsed === 'major_hwy'
-          ? '⏳ 高速道路・ICへ優先吸着中...'
+          ? '⏳ 高速道路（本線）へ吸着中...'
           : modeUsed === 'major_no_hwy'
             ? '⏳ 国道・幹線道路へ吸着中...'
             : '⏳ 解禁モードで道路へ吸着中...';

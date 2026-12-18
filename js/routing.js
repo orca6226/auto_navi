@@ -737,7 +737,7 @@ window.Routing = (() => {
     const tollOpts = useHighways
       ? { use_highways: 0.95, use_tolls: 0.90, toll_booth_penalty: 0, toll_booth_cost: 0 }
       : icBridgeTollHint
-        ? { use_highways: 0.80, use_tolls: 0.25, toll_booth_penalty: 300, toll_booth_cost: 60 }
+        ? { use_highways: 0.80, use_tolls: 0.05, toll_booth_penalty: 300, toll_booth_cost: 60 }
         : { use_highways: 0.80, use_tolls: 0.0, toll_booth_penalty: 3000, toll_booth_cost: 600 };
 
     const autoOpts = {
@@ -1125,7 +1125,7 @@ window.Routing = (() => {
                 : 'unclassified';
           const nameLabel =
             seg.mode === 'major_hwy'
-              ? '手書き高速優先区間'
+              ? '手書き高速限定区間'
               : seg.mode === 'major_no_hwy'
                 ? '手書き主要道(高速禁止)区間'
                 : '手書き解禁区間';
@@ -1200,18 +1200,8 @@ window.Routing = (() => {
       }
     }
     if (mode === 'major_hwy') {
-      // 高速本線(motorway)を最優先。ICランプ(motorway_link)はループ・逆走誤吸着防止のため対象外
-      switch (hw) {
-        case 'motorway':       return distM * 0.32;
-        case 'motorway_link':  return Infinity;
-        case 'trunk':          return distM * 1.50 + 300;
-        case 'trunk_link':     return distM * 1.55 + 310;
-        case 'primary':        return distM * 1.80 + 380;
-        case 'primary_link':   return distM * 1.90 + 400;
-        case 'secondary':      return distM * 2.70 + 580;
-        case 'secondary_link': return distM * 2.85 + 600;
-        default:               return Infinity;
-      }
+      // 高速限定：高速道路本線（motorway）のみ吸着対象
+      return hw === 'motorway' ? distM * 0.32 : Infinity;
     }
     // unlock（解禁モード）：細街路含め軌跡近傍へ素直に吸着
     if (hw === 'service') return distM * 1.15 + 35;
@@ -1241,7 +1231,7 @@ window.Routing = (() => {
       mode === 'major_no_hwy'
         ? `motorway|${MAJOR_HIGHWAYS_NO_HWY}`
         : mode === 'major_hwy'
-          ? 'motorway|trunk|trunk_link|primary|primary_link|secondary|secondary_link'
+          ? 'motorway'
           : FREE_HIGHWAYS_WITH_HWY;
 
     const queryTimeoutSec = Math.max(2, Math.ceil(timeoutMs / 1000));
@@ -1278,7 +1268,7 @@ window.Routing = (() => {
 
     const snapped = [];
     let snappedCount = 0;
-    const maxOnewayAngle = mode === 'major_hwy' ? 65 : MAX_ONEWAY_SNAP_ANGLE_DEG;
+    const maxOnewayAngle = mode === 'major_hwy' ? 78 : MAX_ONEWAY_SNAP_ANGLE_DEG;
 
     for (const anchor of anchors) {
       let bestScore = Infinity;
@@ -1288,7 +1278,7 @@ window.Routing = (() => {
         const tags = w.tags || {};
         const hw = tags.highway;
         if (mode === 'major_no_hwy' && (hw === 'motorway_link' || tags.toll === 'yes')) continue;
-        if (mode === 'major_hwy' && hw === 'motorway_link') continue;
+        if (mode === 'major_hwy' && hw !== 'motorway') continue;
 
         const oneway = tags.oneway;
         const isRoundabout = tags.junction === 'roundabout';
@@ -1366,8 +1356,23 @@ window.Routing = (() => {
       }
     }
 
+    // 高速限定（major_hwy）：始点または終点が motorway に吸着できなければ下道へ逃がさず失敗扱い
+    if (mode === 'major_hwy') {
+      if (
+        snapped.length < 2 ||
+        !snapped[0].snapped ||
+        !snapped[snapped.length - 1].snapped ||
+        snapped[0].highway !== 'motorway' ||
+        snapped[snapped.length - 1].highway !== 'motorway'
+      ) {
+        return { snappedAnchors: [], matchedRoadCount: 0 };
+      }
+      const motorwayOnly = snapped.filter(pt => pt.snapped && pt.highway === 'motorway');
+      return { snappedAnchors: motorwayOnly, matchedRoadCount: motorwayOnly.length };
+    }
+
     // 補強点（isFiller）のジグザグ防止ガード：始点・終点が高ランク幹線なら低ランク／未吸着へ落ちた補強点を除外
-    if ((mode === 'major_no_hwy' || mode === 'major_hwy') && snapped.length >= 3) {
+    if (mode === 'major_no_hwy' && snapped.length >= 3) {
       const HIGH_RANK = new Set(['motorway', 'trunk', 'primary']);
       const first = snapped[0];
       const last = snapped[snapped.length - 1];
@@ -1385,11 +1390,13 @@ window.Routing = (() => {
     return { snappedAnchors: snapped, matchedRoadCount: snappedCount };
   }
 
-  // --- 吸着済みアンカー点同士をモード別設定の Valhalla で滑らかに接続（3段階400リトライ） ---
+  // --- 吸着済みアンカー点同士をモード別設定の Valhalla で滑らかに接続（段階的400リトライ） ---
   async function routeHandAnchorsViaValhalla(snappedAnchors, mode, baseUseHighways = false, retryStage = 0) {
     const stage = typeof retryStage === 'number' ? retryStage : (retryStage ? 0 : 1);
-    const useSearchFilter = stage === 0;
-    const useHeading = stage < 2;
+    const isHwyOnly = mode === 'major_hwy';
+    const maxRetryStage = isHwyOnly ? 1 : 2;
+    const useSearchFilter = isHwyOnly ? true : stage === 0;
+    const useHeading = isHwyOnly ? true : stage < 2;
 
     const locations = snappedAnchors.map((a, idx) => {
       const loc = {
@@ -1402,14 +1409,14 @@ window.Routing = (() => {
         if (stage === 1) {
           loc.heading_tolerance = 90;
         } else {
-          loc.heading_tolerance = a.isFiller ? 80 : (mode === 'major_hwy' ? 55 : 65);
+          loc.heading_tolerance = a.isFiller ? 80 : (isHwyOnly ? 60 : 65);
         }
       }
       if (useSearchFilter) {
         if (mode === 'major_no_hwy') {
           loc.search_filter = { min_road_class: 'tertiary' };
-        } else if (mode === 'major_hwy') {
-          loc.search_filter = { max_road_class: 'motorway', min_road_class: 'secondary' };
+        } else if (isHwyOnly) {
+          loc.search_filter = { max_road_class: 'motorway', min_road_class: 'motorway' };
         }
       }
       return loc;
@@ -1482,7 +1489,7 @@ window.Routing = (() => {
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
-        if (res.status === 400 && stage < 2) {
+        if (res.status === 400 && stage < maxRetryStage) {
           return await routeHandAnchorsViaValhalla(snappedAnchors, mode, baseUseHighways, stage + 1);
         }
         throw new Error(`Valhalla hand-route HTTP ${res.status}: ${errText}`);
@@ -1723,7 +1730,7 @@ window.Routing = (() => {
       return {
         ok: false,
         reason: mode === 'major_hwy'
-          ? 'なぞった周辺に高速道路・主要道路が見つかりませんでした。高速道路付近をなぞるか別モードをお試しください。'
+          ? 'なぞった周辺に高速道路が見つかりませんでした。高速道路に沿ってなぞってください。'
           : mode === 'major_no_hwy'
             ? 'なぞった周辺に国道・主要道路が見つかりませんでした。解禁モードをお試しください。'
             : 'なぞった周辺に通行可能な道路が見つかりませんでした。'
@@ -1759,8 +1766,8 @@ window.Routing = (() => {
       console.warn('[Routing] Valhalla hand-anchor routing failed, falling back to OSRM:', valErr.message);
     }
 
-    // 4. Valhalla一時障害時のフォールバック（OSRM）
-    if (mode !== 'major_no_hwy') {
+    // 4. Valhalla一時障害時のフォールバック（OSRM：解禁モードのみ。高速限定・有料回避は下道/有料混入防止のため対象外）
+    if (mode === 'unlock') {
       try {
         const osrmPts = snappedAnchors.map(a => [a.lat, a.lng]);
         const osrmRes = await routeViaOSRM(osrmPts, zoom, true);
@@ -1770,7 +1777,12 @@ window.Routing = (() => {
       } catch (oErr) {}
     }
 
-    return { ok: false, reason: '道路へのルート吸着に失敗しました。通信状況をご確認のうえ再度なぞってください。' };
+    return {
+      ok: false,
+      reason: mode === 'major_hwy'
+        ? 'なぞった周辺に高速道路が見つかりませんでした。高速道路に沿ってなぞってください。'
+        : '道路へのルート吸着に失敗しました。通信状況をご確認のうえ再度なぞってください。'
+    };
   }
 
   // --- ルート形状から案内ステップ（右折・左折・直進等）を自動生成 ---
