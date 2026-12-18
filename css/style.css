@@ -452,7 +452,7 @@ body, html {
   display: block;
 }
 
-/* ヘディングアップ回転用ラッパー（画面外に余白が出ないよう170%サイズ） */
+/* ヘディングアップ回転用ラッパー（どの画面幅・回転角でも四隅に余白が出ない正方形） */
 #map-rotate-wrap {
   position: absolute;
   width: 100%;
@@ -464,10 +464,11 @@ body, html {
 }
 
 #app.mode-screen-3.heading-up #map-rotate-wrap {
-  width: 170%;
-  height: 170%;
-  left: -35%;
-  top: -35%;
+  width: 125vmax;
+  height: 125vmax;
+  left: calc(50% - 62.5vmax);
+  top: calc(50% - 62.5vmax);
+  transform-origin: 50% 50%;
 }
 
 #map {
