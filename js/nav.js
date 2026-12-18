@@ -18,7 +18,20 @@ window.Nav = (() => {
   let carMarker = null;
   let currentPos = null; // { lat, lng, heading, speedMps, accuracy }
   let smoothedHeading = 0;
+  let displayHeading = 0; // CSS回転用の連続累積角度（0/360°跨ぎの逆回転防止）
   let lastHeadingUpApplied = null;
+  let pendingTargetZoom = null;
+
+  // カスタムパン・追従一時停止（6秒操作なしで自動復帰）
+  const FOLLOW_RESUME_DELAY_MS = 6000;
+  let isUserPanning = false;
+  let isCustomPanning = false;
+  let panLastX = 0;
+  let panLastY = 0;
+  let panMoved = false;
+  let followResumeTimer = null;
+  let customPanBound = false;
+  let mapPanEventsBound = false;
 
   // ルート進捗管理
   let activeLatLngs = [];
@@ -207,6 +220,193 @@ window.Nav = (() => {
     });
   }
 
+  function syncDisplayHeading(reset = false) {
+    if (reset) {
+      displayHeading = smoothedHeading;
+      return;
+    }
+    const normDisplay = ((displayHeading % 360) + 360) % 360;
+    const step = Routing.angleDiffDeg(normDisplay, smoothedHeading);
+    displayHeading += step;
+  }
+
+  function syncMapDragging(map, shouldRotate, isDrawingMode) {
+    if (!map || !map.dragging) return;
+    if (isDrawingMode || shouldRotate) {
+      map.dragging.disable();
+    } else {
+      map.dragging.enable();
+    }
+  }
+
+  function clearFollowResumeTimer() {
+    if (followResumeTimer !== null) {
+      clearTimeout(followResumeTimer);
+      followResumeTimer = null;
+    }
+  }
+
+  function pauseAutoFollow() {
+    isUserPanning = true;
+    clearFollowResumeTimer();
+  }
+
+  function scheduleFollowResume() {
+    clearFollowResumeTimer();
+    followResumeTimer = setTimeout(() => {
+      followResumeTimer = null;
+      if (!isNavigating) return;
+      isUserPanning = false;
+      const ctx = window.App ? window.App.getMapContext() : null;
+      if (ctx && (ctx.currentScreen === 3 || ctx.currentScreen === 4)) {
+        syncDisplayHeading(false);
+        updateCarAndRotation(ctx.map, ctx.carLayerGroup, ctx.currentScreen, ctx.isDrawingMode, true);
+      }
+    }, FOLLOW_RESUME_DELAY_MS);
+  }
+
+  function isInteractivePanTarget(target) {
+    if (!target || typeof target.closest !== 'function') return false;
+    return Boolean(target.closest(
+      'button, input, select, textarea, a, .nav-menu-dropdown, #top-right-tools, #s3-top-left-status, #s3-bottom-left-tools, #nav-bottom-dock, #draw-banner, #gps-badge, #radius-popup, .modal-backdrop'
+    ));
+  }
+
+  function canStartCustomPan(target) {
+    if (!isNavigating) return false;
+    const ctx = window.App ? window.App.getMapContext() : null;
+    if (!ctx || ctx.currentScreen !== 3) return false;
+    if (!headingUp || tempNorthUp || ctx.isDrawingMode || ctx.isAddingWaypoint) return false;
+    const menuDd = document.getElementById('nav-menu-dropdown');
+    if (menuDd && menuDd.style.display !== 'none') return false;
+    if (isInteractivePanTarget(target)) return false;
+    return true;
+  }
+
+  function bindCustomPanEvents() {
+    if (customPanBound) return;
+    const stage = document.getElementById('map-stage');
+    if (!stage) return;
+    customPanBound = true;
+
+    const startDrag = (clientX, clientY, target) => {
+      if (!canStartCustomPan(target)) return false;
+      isCustomPanning = true;
+      panLastX = clientX;
+      panLastY = clientY;
+      panMoved = false;
+      return true;
+    };
+
+    const moveDrag = (clientX, clientY) => {
+      if (!isCustomPanning) return false;
+      const ctx = window.App ? window.App.getMapContext() : null;
+      if (!ctx || !ctx.map || ctx.currentScreen !== 3 || !headingUp || tempNorthUp || ctx.isDrawingMode || ctx.isAddingWaypoint) {
+        isCustomPanning = false;
+        return false;
+      }
+      const screenDx = clientX - panLastX;
+      const screenDy = clientY - panLastY;
+      panLastX = clientX;
+      panLastY = clientY;
+      if (!panMoved && Math.hypot(screenDx, screenDy) < 2) return false;
+      if (!panMoved) {
+        panMoved = true;
+        pauseAutoFollow();
+      }
+      const rad = (displayHeading * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      const mapDx = screenDx * cos - screenDy * sin;
+      const mapDy = screenDx * sin + screenDy * cos;
+      if (typeof ctx.map.panBy === 'function') {
+        ctx.map.panBy([-mapDx, -mapDy], { animate: false });
+      }
+      return true;
+    };
+
+    const endDrag = () => {
+      if (!isCustomPanning) return;
+      const didMove = panMoved;
+      isCustomPanning = false;
+      panMoved = false;
+      if (didMove) {
+        scheduleFollowResume();
+      }
+    };
+
+    stage.addEventListener('touchstart', (e) => {
+      if (!e.touches || e.touches.length !== 1) {
+        // 2本指ピンチ等はカスタムパンを発動しない
+        if (isCustomPanning) {
+          isCustomPanning = false;
+          if (panMoved) {
+            panMoved = false;
+            scheduleFollowResume();
+          }
+        }
+        return;
+      }
+      const t = e.touches[0];
+      startDrag(t.clientX, t.clientY, e.target);
+    }, { passive: true });
+
+    stage.addEventListener('touchmove', (e) => {
+      if (!isCustomPanning) return;
+      if (!e.touches || e.touches.length !== 1) {
+        isCustomPanning = false;
+        if (panMoved) {
+          panMoved = false;
+          scheduleFollowResume();
+        }
+        return;
+      }
+      const t = e.touches[0];
+      if (moveDrag(t.clientX, t.clientY) && e.cancelable) {
+        e.preventDefault();
+      }
+    }, { passive: false });
+
+    stage.addEventListener('touchend', endDrag, { passive: true });
+    stage.addEventListener('touchcancel', endDrag, { passive: true });
+
+    stage.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      startDrag(e.clientX, e.clientY, e.target);
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!isCustomPanning) return;
+      moveDrag(e.clientX, e.clientY);
+    });
+    window.addEventListener('mouseup', endDrag);
+  }
+
+  function bindMapPanEvents(map) {
+    if (mapPanEventsBound || !map || typeof map.on !== 'function') return;
+    mapPanEventsBound = true;
+    map.on('dragstart', () => {
+      if (!isNavigating) return;
+      const ctx = window.App ? window.App.getMapContext() : null;
+      if (!ctx || ctx.currentScreen !== 3 || ctx.isDrawingMode) return;
+      pauseAutoFollow();
+    });
+    map.on('dragend', () => {
+      if (isNavigating && isUserPanning) {
+        scheduleFollowResume();
+      }
+    });
+    map.on('zoomstart', () => {
+      if (isNavigating && isUserPanning) {
+        clearFollowResumeTimer();
+      }
+    });
+    map.on('zoomend', () => {
+      if (isNavigating && isUserPanning) {
+        scheduleFollowResume();
+      }
+    });
+  }
+
   function computeCenteredTargetLatLng(map, lat, lng, shouldRotate, zoom) {
     if (!shouldRotate || typeof map.project !== 'function' || typeof map.unproject !== 'function') {
       return [lat, lng];
@@ -223,18 +423,40 @@ window.Nav = (() => {
     return [shifted.lat, shifted.lng];
   }
 
-  function updateCarAndRotation(map, carLayerGroup, screenNum, isDrawingMode, forceInvalidate = false) {
+  function updateCarAndRotation(map, carLayerGroup, screenNum, isDrawingMode, forceInvalidate = false, targetZoom = null) {
     if (!currentPos || !map || !carLayerGroup) return;
 
     const app = document.getElementById('app');
     const wrap = document.getElementById('map-rotate-wrap');
     const shouldRotate = screenNum === 3 && headingUp && !tempNorthUp && !isDrawingMode;
+
+    syncMapDragging(map, shouldRotate, isDrawingMode);
+
+    const icon = createCarIcon(smoothedHeading);
+    if (!carMarker) {
+      carMarker = L.marker([currentPos.lat, currentPos.lng], { icon, zIndexOffset: 1000 }).addTo(carLayerGroup);
+    } else {
+      carMarker.setLatLng([currentPos.lat, currentPos.lng]);
+      carMarker.setIcon(icon);
+    }
+
+    // ユーザーの手動スワイプ・追従一時停止中は地図移動・自動ズーム・回転を保留
+    if (isUserPanning && screenNum === 3 && !isDrawingMode && !forceInvalidate) {
+      if (targetZoom !== null) {
+        pendingTargetZoom = targetZoom;
+      }
+      return;
+    }
+
     const hadHeadingUpClass = app.classList.contains('heading-up');
     const needsInvalidate = forceInvalidate || hadHeadingUpClass !== shouldRotate || lastHeadingUpApplied !== shouldRotate;
 
     if (shouldRotate) {
+      if (!hadHeadingUpClass) {
+        syncDisplayHeading(true);
+      }
       app.classList.add('heading-up');
-      wrap.style.transform = `rotate(${(-smoothedHeading).toFixed(1)}deg)`;
+      wrap.style.transform = `rotate(${(-displayHeading).toFixed(1)}deg)`;
     } else {
       app.classList.remove('heading-up');
       wrap.style.transform = 'rotate(0deg)';
@@ -245,18 +467,19 @@ window.Nav = (() => {
       map.invalidateSize({ animate: false });
     }
 
-    const icon = createCarIcon(smoothedHeading);
-    if (!carMarker) {
-      carMarker = L.marker([currentPos.lat, currentPos.lng], { icon, zIndexOffset: 1000 }).addTo(carLayerGroup);
-    } else {
-      carMarker.setLatLng([currentPos.lat, currentPos.lng]);
-      carMarker.setIcon(icon);
-    }
-
     if (screenNum === 3 || screenNum === 4) {
-      const zoom = typeof map.getZoom === 'function' ? map.getZoom() : BASE_ZOOM;
+      const currentZoom = typeof map.getZoom === 'function' ? map.getZoom() : BASE_ZOOM;
+      const requestedZoom = targetZoom !== null ? targetZoom : pendingTargetZoom;
+      pendingTargetZoom = null;
+
+      let zoom = currentZoom;
+      if (requestedZoom !== null) {
+        zoom = requestedZoom === TURN_ZOOM ? Math.max(currentZoom, TURN_ZOOM) : requestedZoom;
+      }
+
+      const zoomChanged = zoom !== currentZoom;
       const targetCenter = computeCenteredTargetLatLng(map, currentPos.lat, currentPos.lng, shouldRotate, zoom);
-      if (needsInvalidate) {
+      if (needsInvalidate || zoomChanged) {
         map.setView(targetCenter, zoom, { animate: false });
       } else {
         map.panTo(targetCenter, { animate: true, duration: 0.4 });
@@ -266,11 +489,14 @@ window.Nav = (() => {
 
   function toggleHeadingMode() {
     headingUp = !headingUp;
+    isUserPanning = false;
+    isCustomPanning = false;
+    clearFollowResumeTimer();
     const btn = document.getElementById('btn-heading-mode');
     if (btn) btn.textContent = headingUp ? '🧭 進行方向上' : '🧭 北上固定';
     const ctx = window.App ? window.App.getMapContext() : null;
     if (ctx) {
-      updateCarAndRotation(ctx.map, ctx.carLayerGroup, ctx.currentScreen, ctx.isDrawingMode);
+      updateCarAndRotation(ctx.map, ctx.carLayerGroup, ctx.currentScreen, ctx.isDrawingMode, true);
     }
   }
 
@@ -278,7 +504,7 @@ window.Nav = (() => {
     tempNorthUp = Boolean(enabled);
     const ctx = window.App ? window.App.getMapContext() : null;
     if (ctx) {
-      updateCarAndRotation(ctx.map, ctx.carLayerGroup, ctx.currentScreen, ctx.isDrawingMode);
+      updateCarAndRotation(ctx.map, ctx.carLayerGroup, ctx.currentScreen, ctx.isDrawingMode, true);
     }
   }
 
@@ -297,6 +523,10 @@ window.Nav = (() => {
     alerted150StepIdx = -1;
     alerted30StepIdx = -1;
     lastHeadingUpApplied = null;
+    pendingTargetZoom = null;
+    isUserPanning = false;
+    isCustomPanning = false;
+    clearFollowResumeTimer();
 
     if (activeLatLngs.length >= 2) {
       const initBearing = getLookaheadBearingOnRoute(0, 50);
@@ -304,6 +534,7 @@ window.Nav = (() => {
         ? initBearing
         : Routing.bearingDeg(activeLatLngs[0][0], activeLatLngs[0][1], activeLatLngs[1][0], activeLatLngs[1][1]);
     }
+    syncDisplayHeading(true);
     currentPos = {
       lat: startPoint.lat,
       lng: startPoint.lng,
@@ -313,9 +544,11 @@ window.Nav = (() => {
     };
 
     const ctx = window.App.getMapContext();
-    ctx.map.setView([currentPos.lat, currentPos.lng], BASE_ZOOM, { animate: false });
-    updateCarAndRotation(ctx.map, ctx.carLayerGroup, 3, false, true);
-    evaluateProgress(currentPos.lat, currentPos.lng, currentPos.accuracy);
+    bindCustomPanEvents();
+    bindMapPanEvents(ctx.map);
+    const evalRes = evaluateProgress(currentPos.lat, currentPos.lng, currentPos.accuracy);
+    const initZoom = (evalRes && evalRes.targetZoom) || BASE_ZOOM;
+    updateCarAndRotation(ctx.map, ctx.carLayerGroup, 3, false, true, initZoom);
     startGpsWatch();
   }
 
@@ -327,9 +560,18 @@ window.Nav = (() => {
     activeZoomStepIdx = -1;
     turnZoomHoldUntilTime = 0;
     lastHeadingUpApplied = null;
+    pendingTargetZoom = null;
+    isUserPanning = false;
+    isCustomPanning = false;
+    clearFollowResumeTimer();
     stopGpsWatch();
     stopSimDrive();
     releaseWakeLock();
+
+    const ctx = window.App ? window.App.getMapContext() : null;
+    if (ctx && ctx.map && !ctx.isDrawingMode) {
+      syncMapDragging(ctx.map, false, false);
+    }
 
     const app = document.getElementById('app');
     app.classList.remove('heading-up', 'nav-yellow');
@@ -385,8 +627,13 @@ window.Nav = (() => {
     if (!isNavigating) return;
 
     let routeLookaheadHeading = null;
+    let targetZoom = null;
     if (!manualOverridePhase) {
-      routeLookaheadHeading = evaluateProgress(lat, lng, accuracy || 15);
+      const evalRes = evaluateProgress(lat, lng, accuracy || 15);
+      if (evalRes) {
+        routeLookaheadHeading = evalRes.heading;
+        targetZoom = evalRes.targetZoom;
+      }
     }
 
     let targetHeading = smoothedHeading;
@@ -413,6 +660,7 @@ window.Nav = (() => {
       const maxStep = isSim ? 18 : 24;
       const stepDeg = Math.max(-maxStep, Math.min(maxStep, diff * factor));
       smoothedHeading = (smoothedHeading + stepDeg + 360) % 360;
+      syncDisplayHeading(false);
     }
 
     currentPos = {
@@ -434,12 +682,12 @@ window.Nav = (() => {
     }
 
     const ctx = window.App.getMapContext();
-    updateCarAndRotation(ctx.map, ctx.carLayerGroup, ctx.currentScreen, ctx.isDrawingMode, forceInvalidate);
+    updateCarAndRotation(ctx.map, ctx.carLayerGroup, ctx.currentScreen, ctx.isDrawingMode, forceInvalidate, targetZoom);
   }
 
   // --- ルート追従判定（通常 → 黄色接近 → 赤逸脱） ---
   function evaluateProgress(lat, lng, accuracy) {
-    if (activeLatLngs.length < 2) return null;
+    if (activeLatLngs.length < 2) return { heading: null, targetZoom: null };
 
     let bestDist = Infinity;
     let bestSegIdx = 0;
@@ -475,7 +723,7 @@ window.Nav = (() => {
           playChime('red');
           hasPlayedRedAlert = true;
         }
-        return null;
+        return { heading: null, targetZoom: null };
       }
     } else if (bestDist <= 35) {
       offRouteStreak = 0;
@@ -564,27 +812,31 @@ window.Nav = (() => {
       isApproachingZoom ||
       (activeZoomStepIdx !== -1 && (turnZoomHoldUntilTime === 0 || nowMs < turnZoomHoldUntilTime));
 
+    let targetZoom = null;
     if (shouldKeepTurnZoom) {
       if (!isAutoTurnZoomed) {
-        if (ctx.map.getZoom() < TURN_ZOOM) {
-          ctx.map.setZoom(TURN_ZOOM);
-        }
+        targetZoom = TURN_ZOOM;
         isAutoTurnZoomed = true;
       }
     } else if (isAutoTurnZoomed) {
-      ctx.map.setZoom(BASE_ZOOM);
+      targetZoom = BASE_ZOOM;
       isAutoTurnZoomed = false;
       activeZoomStepIdx = -1;
       turnZoomHoldUntilTime = 0;
     }
 
-    return bestDist <= 35 ? getLookaheadBearingOnRoute(progressM, 45) : null;
+    const heading = bestDist <= 35 ? getLookaheadBearingOnRoute(progressM, 45) : null;
+    return { heading, targetZoom };
   }
 
   // --- 室内テスト切替（通常 / 接近 / 逸脱） ---
   function setManualPhase(phase) {
     stopSimDrive();
     manualOverridePhase = phase === 'auto' ? null : phase;
+    isUserPanning = false;
+    isCustomPanning = false;
+    clearFollowResumeTimer();
+    pendingTargetZoom = null;
     const app = document.getElementById('app');
     const ctx = window.App.getMapContext();
 
@@ -596,17 +848,26 @@ window.Nav = (() => {
       isAutoTurnZoomed = false;
       activeZoomStepIdx = -1;
       turnZoomHoldUntilTime = 0;
-      ctx.map.setZoom(BASE_ZOOM);
+      if (currentPos) {
+        updateCarAndRotation(ctx.map, ctx.carLayerGroup, 3, false, true, BASE_ZOOM);
+      } else {
+        ctx.map.setView(ctx.map.getCenter(), BASE_ZOOM, { animate: false });
+      }
     } else if (phase === 'yellow') {
       window.App.goToScreen(3);
       app.classList.add('nav-yellow');
       document.getElementById('s3-turn-main').textContent = '100m先 右折';
       document.getElementById('s3-turn-sub').textContent = '交差点一時拡大中（黄色＋2音チャイム）';
       isAutoTurnZoomed = true;
-      ctx.map.setZoom(TURN_ZOOM);
+      if (currentPos) {
+        updateCarAndRotation(ctx.map, ctx.carLayerGroup, 3, false, true, TURN_ZOOM);
+      } else {
+        ctx.map.setView(ctx.map.getCenter(), TURN_ZOOM, { animate: false });
+      }
       playChime('yellow');
     } else if (phase === 'red') {
       window.App.goToScreen(4);
+      syncMapDragging(ctx.map, false, false);
       playChime('red');
     }
   }
@@ -625,6 +886,7 @@ window.Nav = (() => {
     const lookaheadHeading = getLookaheadBearingOnRoute(simDistM, 45);
     if (isFirstStep && typeof lookaheadHeading === 'number') {
       smoothedHeading = lookaheadHeading;
+      syncDisplayHeading(true);
     }
     onNewPosition(posPt[0], posPt[1], lookaheadHeading, 13.9, 5, true, isFirstStep);
 
@@ -662,8 +924,16 @@ window.Nav = (() => {
     }
 
     manualOverridePhase = null;
+    isUserPanning = false;
+    isCustomPanning = false;
+    clearFollowResumeTimer();
+    pendingTargetZoom = null;
     if (!isNavigating) isNavigating = true;
     const ctx = window.App ? window.App.getMapContext() : null;
+    if (ctx && ctx.map) {
+      bindCustomPanEvents();
+      bindMapPanEvents(ctx.map);
+    }
     if (ctx && ctx.currentScreen !== 3) {
       window.App.goToScreen(3);
     }
@@ -781,12 +1051,17 @@ window.Nav = (() => {
       manualOverridePhase = null;
       offRouteStreak = 0;
       hasPlayedRedAlert = false;
-      const ctx = window.App.getMapContext();
-      if (ctx && ctx.map) {
-        ctx.map.setZoom(BASE_ZOOM);
-      }
+      isUserPanning = false;
+      isCustomPanning = false;
+      clearFollowResumeTimer();
+      pendingTargetZoom = null;
       window.App.goToScreen(3);
-      evaluateProgress(origin[0], origin[1], currentPos ? currentPos.accuracy : 10);
+      const evalRes = evaluateProgress(origin[0], origin[1], currentPos ? currentPos.accuracy : 10);
+      const rerouteZoom = (evalRes && evalRes.targetZoom) || BASE_ZOOM;
+      const ctx = window.App.getMapContext();
+      if (ctx) {
+        updateCarAndRotation(ctx.map, ctx.carLayerGroup, 3, false, true, rerouteZoom);
+      }
     } catch (e) {
       alert('リルート計算に失敗しました。Googleマップ復帰をお使いください。');
     } finally {

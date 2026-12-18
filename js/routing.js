@@ -16,6 +16,20 @@ window.Routing = (() => {
   const overpassCache = new Map();
   const MAX_CACHE_ENTRIES = 36;
 
+  // 手書き吸着・マップマッチング調整用定数
+  const OVERPASS_SNAP_TIMEOUT_MS = 4000;
+  const OVERPASS_SNAP_MAX_ATTEMPTS = 2;
+  const MAX_ONEWAY_SNAP_ANGLE_DEG = 70;
+  const TRACE_ROUTE_URL = 'https://valhalla1.openstreetmap.de/trace_route';
+  const TRACE_ROUTE_TIMEOUT_MS = 8000;
+  const TRACE_ROUTE_MAX_POINTS = 90;
+  const TRACE_ROUTE_MIN_SPACING_M = 35;
+  const TRACE_ROUTE_MAX_SPACING_M = 80;
+  const TRACE_ROUTE_OPTIONS = {
+    gps_accuracy: 40,
+    search_radius: 60
+  };
+
   // 主要道路（一般県道クラスの tertiary までを幹線ネットワークに含める）
   const MAJOR_HIGHWAYS_WITH_HWY = 'motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link';
   const MAJOR_HIGHWAYS_NO_HWY = 'trunk|trunk_link|primary|primary_link|secondary|secondary_link|tertiary|tertiary_link';
@@ -308,12 +322,37 @@ window.Routing = (() => {
       });
     }
 
-    // 主要道路モード（major_no_hwy / major_hwy）：直線に近い軌跡は「始点・終点」のみ、大きく曲がる軌跡でも途中の屈曲点は最大2点まで
-    const dpEps = Math.max(380, totalLenM * 0.075, metersPerPixel * 24);
+    // 主要道路モード（major_no_hwy / major_hwy）：市街地L字・緩いカーブも残しつつ最大5点、全長に応じて最低3〜4点を補強
+    const dpEps = Math.max(110, totalLenM * 0.04, metersPerPixel * 12);
     const dp = douglasPeucker(despiked, dpEps);
     const startPt = despiked[0];
     const endPt = despiked[despiked.length - 1];
-    const minAnchorGapM = Math.max(700, totalLenM * 0.18);
+    const minAnchorGapM = Math.max(220, totalLenM * 0.11);
+
+    const cumDespiked = [0];
+    for (let i = 1; i < despiked.length; i++) {
+      cumDespiked.push(
+        cumDespiked[i - 1] + haversineMeters(despiked[i - 1][0], despiked[i - 1][1], despiked[i][0], despiked[i][1])
+      );
+    }
+
+    function sampleAlongDespiked(targetDistM) {
+      const clamped = Math.max(0, Math.min(totalLenM, targetDistM));
+      let idx = 0;
+      while (idx < cumDespiked.length - 2 && cumDespiked[idx + 1] < clamped) {
+        idx++;
+      }
+      const d0 = cumDespiked[idx];
+      const d1 = cumDespiked[idx + 1] || d0 + 1;
+      const ratio = Math.max(0, Math.min(1, (clamped - d0) / Math.max(0.01, d1 - d0)));
+      const a = despiked[idx];
+      const b = despiked[idx + 1] || a;
+      const pt = [
+        Number((a[0] + (b[0] - a[0]) * ratio).toFixed(6)),
+        Number((a[1] + (b[1] - a[1]) * ratio).toFixed(6))
+      ];
+      return { pt, rawIdx: ratio < 0.5 ? idx : idx + 1, distM: clamped, isFiller: true };
+    }
 
     const interiorCandidates = [];
     for (let i = 1; i < dp.length - 1; i++) {
@@ -330,7 +369,7 @@ window.Routing = (() => {
       const turnAngle = Math.abs(angleDiffDeg(b1, b2));
       const chordSeg = pointToSegmentMeters(pCurr[0], pCurr[1], startPt[0], startPt[1], endPt[0], endPt[1]);
 
-      if (turnAngle < 22 && chordSeg.dist < Math.max(480, totalLenM * 0.10)) {
+      if (turnAngle < 14 && chordSeg.dist < Math.max(140, totalLenM * 0.045)) {
         continue;
       }
 
@@ -347,6 +386,8 @@ window.Routing = (() => {
       interiorCandidates.push({
         pt: pCurr,
         rawIdx,
+        distM: cumDespiked[rawIdx],
+        isFiller: false,
         importance: chordSeg.dist * (1 + turnAngle / 45)
       });
     }
@@ -354,7 +395,7 @@ window.Routing = (() => {
     interiorCandidates.sort((a, b) => b.importance - a.importance);
     const chosenInteriors = [];
     for (const cand of interiorCandidates) {
-      if (chosenInteriors.length >= 2) break;
+      if (chosenInteriors.length >= 3) break;
       const tooClose = chosenInteriors.some(
         c => haversineMeters(c.pt[0], c.pt[1], cand.pt[0], cand.pt[1]) < minAnchorGapM
       );
@@ -362,18 +403,44 @@ window.Routing = (() => {
         chosenInteriors.push(cand);
       }
     }
-    chosenInteriors.sort((a, b) => a.rawIdx - b.rawIdx);
+    chosenInteriors.sort((a, b) => a.distM - b.distM);
 
     const anchorEntries = [
-      { pt: startPt, rawIdx: 0 },
+      { pt: startPt, rawIdx: 0, distM: 0, isFiller: false },
       ...chosenInteriors,
-      { pt: endPt, rawIdx: despiked.length - 1 }
+      { pt: endPt, rawIdx: despiked.length - 1, distM: totalLenM, isFiller: false }
     ];
+
+    // 全長に応じた最低アンカー点数ルール（<400m: 2点、400〜1200m未満: 3点、1200m以上: 4点）
+    const requiredMinAnchors = totalLenM >= 1200 ? 4 : totalLenM >= 400 ? 3 : 2;
+    if (anchorEntries.length < requiredMinAnchors) {
+      if (anchorEntries.length === 2 && requiredMinAnchors === 3) {
+        anchorEntries.splice(1, 0, sampleAlongDespiked(totalLenM / 2));
+      } else if (anchorEntries.length === 2 && requiredMinAnchors === 4) {
+        anchorEntries.splice(1, 0, sampleAlongDespiked(totalLenM / 3), sampleAlongDespiked((totalLenM * 2) / 3));
+      } else {
+        while (anchorEntries.length < requiredMinAnchors) {
+          let widestIdx = 0;
+          let widestGap = -1;
+          for (let k = 0; k < anchorEntries.length - 1; k++) {
+            const gap = anchorEntries[k + 1].distM - anchorEntries[k].distM;
+            if (gap > widestGap) {
+              widestGap = gap;
+              widestIdx = k;
+            }
+          }
+          if (widestGap <= 10) break;
+          const midDist = (anchorEntries[widestIdx].distM + anchorEntries[widestIdx + 1].distM) / 2;
+          anchorEntries.splice(widestIdx + 1, 0, sampleAlongDespiked(midDist));
+        }
+      }
+    }
 
     return anchorEntries.map(entry => ({
       lat: entry.pt[0],
       lng: entry.pt[1],
-      bearing: computeStrokeTangentBearing(despiked, entry.rawIdx, 240)
+      bearing: computeStrokeTangentBearing(despiked, entry.rawIdx, 200),
+      isFiller: Boolean(entry.isFiller)
     }));
   }
 
@@ -470,7 +537,7 @@ window.Routing = (() => {
     overpassCache.set(key, data);
   }
 
-  async function fetchOverpass(query, timeoutMs = 11000) {
+  async function fetchOverpass(query, timeoutMs = 11000, maxAttempts = OVERPASS_ENDPOINTS.length) {
     const cacheKey = query.replace(/\s+/g, ' ').trim();
     if (overpassCache.has(cacheKey)) {
       return overpassCache.get(cacheKey);
@@ -478,8 +545,9 @@ window.Routing = (() => {
 
     let lastErr = null;
     const total = OVERPASS_ENDPOINTS.length;
+    const limit = Math.max(1, Math.min(total, Number(maxAttempts) || total));
 
-    for (let attempt = 0; attempt < total; attempt++) {
+    for (let attempt = 0; attempt < limit; attempt++) {
       const idx = (preferredOverpassIdx + attempt) % total;
       const endpoint = OVERPASS_ENDPOINTS[idx];
       const controller = new AbortController();
@@ -1025,24 +1093,24 @@ window.Routing = (() => {
   // --- 道路ランク重み付け＋上下線分離（一方通行）進行方向判定によるアンカー吸着 ---
   function computeWeightedSnapCost(distM, hw, mode) {
     if (mode === 'major_no_hwy') {
-      // 国道バイパス(trunk)最優先、一般国道(primary)次点、県道(secondary/tertiary)強ペナルティ、高速(motorway)対象外
+      // 国道優先しつつ県道へのワープを抑えるため固定ペナルティを緩和、高速(motorway)は対象外
       switch (hw) {
-        case 'trunk':          return distM * 0.42;
-        case 'trunk_link':     return distM * 0.62 + 35;
-        case 'primary':        return distM * 0.62 + 25;
-        case 'primary_link':   return distM * 0.78 + 55;
-        case 'secondary':      return distM * 1.85 + 260;
-        case 'secondary_link': return distM * 2.00 + 290;
-        case 'tertiary':       return distM * 3.20 + 520;
-        case 'tertiary_link':  return distM * 3.40 + 550;
+        case 'trunk':          return distM * 0.72;
+        case 'trunk_link':     return distM * 0.85 + 20;
+        case 'primary':        return distM * 0.85;
+        case 'primary_link':   return distM * 0.95 + 30;
+        case 'secondary':      return distM * 1.15 + 45;
+        case 'secondary_link': return distM * 1.25 + 60;
+        case 'tertiary':       return distM * 1.45 + 110;
+        case 'tertiary_link':  return distM * 1.60 + 125;
         default:               return Infinity;
       }
     }
     if (mode === 'major_hwy') {
-      // 高速道路(motorway/motorway_link)とIC周辺を最優先、並走一般道への誤吸着を強く抑止
+      // 高速本線(motorway)を最優先。ICランプ(motorway_link)はループ・逆走誤吸着防止のため対象外
       switch (hw) {
         case 'motorway':       return distM * 0.32;
-        case 'motorway_link':  return distM * 0.44 + 20;
+        case 'motorway_link':  return Infinity;
         case 'trunk':          return distM * 1.50 + 300;
         case 'trunk_link':     return distM * 1.55 + 310;
         case 'primary':        return distM * 1.80 + 380;
@@ -1057,7 +1125,12 @@ window.Routing = (() => {
     return distM;
   }
 
-  async function snapAnchorsWithRoadWeights(anchors, rawMode, zoom = 12) {
+  async function snapAnchorsWithRoadWeights(
+    anchors,
+    rawMode,
+    zoom = 12,
+    { timeoutMs = OVERPASS_SNAP_TIMEOUT_MS, maxAttempts = OVERPASS_SNAP_MAX_ATTEMPTS } = {}
+  ) {
     const mode = normalizeHandMode(rawMode);
     if (!anchors || anchors.length === 0) return { snappedAnchors: [], matchedRoadCount: 0 };
 
@@ -1075,17 +1148,18 @@ window.Routing = (() => {
       mode === 'major_no_hwy'
         ? MAJOR_HIGHWAYS_NO_HWY
         : mode === 'major_hwy'
-          ? 'motorway|motorway_link|trunk|trunk_link|primary|primary_link|secondary|secondary_link'
+          ? 'motorway|trunk|trunk_link|primary|primary_link|secondary|secondary_link'
           : FREE_HIGHWAYS_WITH_HWY;
 
+    const queryTimeoutSec = Math.max(2, Math.ceil(timeoutMs / 1000));
     const aroundQueries = anchors
       .map(a => `way(around:${searchRadiusM},${a.lat.toFixed(5)},${a.lng.toFixed(5)})["highway"~"^(${snapRegex})$"]["access"!~"^(private|no)$"];`)
       .join('\n');
-    const query = `[out:json][timeout:10];(\n${aroundQueries}\n);out tags geom;`;
+    const query = `[out:json][timeout:${queryTimeoutSec}];(\n${aroundQueries}\n);out tags geom;`;
 
     let ways = [];
     try {
-      const data = await fetchOverpass(query, 10000);
+      const data = await fetchOverpass(query, timeoutMs, maxAttempts);
       ways = (data.elements || []).filter(el => {
         if (el.type !== 'way' || !Array.isArray(el.geometry) || el.geometry.length < 2) return false;
         return !isNarrowOrRestrictedRoad(el.tags, { allowTightFreeMode: mode === 'unlock' });
@@ -1098,7 +1172,8 @@ window.Routing = (() => {
           lng: a.lng,
           heading: a.bearing,
           highway: '',
-          snapped: false
+          snapped: false,
+          isFiller: Boolean(a.isFiller)
         })),
         matchedRoadCount: -1
       };
@@ -1119,6 +1194,7 @@ window.Routing = (() => {
         const tags = w.tags || {};
         const hw = tags.highway;
         if (mode === 'major_no_hwy' && (hw === 'motorway' || hw === 'motorway_link')) continue;
+        if (mode === 'major_hwy' && hw === 'motorway_link') continue;
 
         const oneway = tags.oneway;
         const isRoundabout = tags.junction === 'roundabout';
@@ -1143,11 +1219,11 @@ window.Routing = (() => {
           if (forwardOnly) {
             travelBearing = segBearingFwd;
             angDiff = Math.abs(angleDiffDeg(anchor.bearing, travelBearing));
-            if (angDiff > 105) continue; // 上下線分離の逆走車線を完全除外
+            if (angDiff > MAX_ONEWAY_SNAP_ANGLE_DEG) continue; // 逆走車線・交差ランプを厳格除外
           } else if (reverseOnly) {
             travelBearing = segBearingRev;
             angDiff = Math.abs(angleDiffDeg(anchor.bearing, travelBearing));
-            if (angDiff > 105) continue;
+            if (angDiff > MAX_ONEWAY_SNAP_ANGLE_DEG) continue;
           } else {
             const dFwd = Math.abs(angleDiffDeg(anchor.bearing, segBearingFwd));
             const dRev = Math.abs(angleDiffDeg(anchor.bearing, segBearingRev));
@@ -1170,7 +1246,8 @@ window.Routing = (() => {
               lng: Number(seg.projLng.toFixed(6)),
               heading: travelBearing,
               highway: hw,
-              snapped: true
+              snapped: true,
+              isFiller: Boolean(anchor.isFiller)
             };
           }
         }
@@ -1188,7 +1265,8 @@ window.Routing = (() => {
           lng: anchor.lng,
           heading: anchor.bearing,
           highway: '',
-          snapped: false
+          snapped: false,
+          isFiller: Boolean(anchor.isFiller)
         });
       }
     }
@@ -1204,7 +1282,7 @@ window.Routing = (() => {
         lon: a.lng,
         type: idx === 0 || idx === snappedAnchors.length - 1 ? 'break' : 'through'
       };
-      if (typeof a.heading === 'number' && Number.isFinite(a.heading) && useStrictSearchFilter) {
+      if (!a.isFiller && typeof a.heading === 'number' && Number.isFinite(a.heading) && useStrictSearchFilter) {
         loc.heading = Math.round(((a.heading % 360) + 360) % 360);
         loc.heading_tolerance = 65;
       }
@@ -1340,7 +1418,10 @@ window.Routing = (() => {
 
     let snappedAnchors = anchors.map(a => ({ lat: a.lat, lng: a.lng, heading: a.bearing, highway: '', snapped: false }));
     try {
-      const snapRes = await snapAnchorsWithRoadWeights(anchors, mode, Math.max(13, zoom));
+      const snapRes = await snapAnchorsWithRoadWeights(anchors, mode, Math.max(13, zoom), {
+        timeoutMs: OVERPASS_SNAP_TIMEOUT_MS,
+        maxAttempts: OVERPASS_SNAP_MAX_ATTEMPTS
+      });
       if (snapRes && Array.isArray(snapRes.snappedAnchors) && snapRes.snappedAnchors.length >= 2) {
         snappedAnchors = snapRes.snappedAnchors;
       }
@@ -1373,11 +1454,135 @@ window.Routing = (() => {
     return [ptA, ptB];
   }
 
+  // --- 解禁モード専用：Valhalla マップマッチング (/trace_route) ---
+  function prepareUnlockTraceShape(rawLatLngs) {
+    if (!Array.isArray(rawLatLngs)) return [];
+    const valid = [];
+    for (const p of rawLatLngs) {
+      if (!Array.isArray(p) || p.length < 2) continue;
+      const lat = Number(p[0]);
+      const lon = Number(p[1]);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+      if (lat < -90 || lat > 90 || lon < -180 || lon > 180) continue;
+      const pt = [Number(lat.toFixed(6)), Number(lon.toFixed(6))];
+      if (valid.length === 0 || haversineMeters(valid[valid.length - 1][0], valid[valid.length - 1][1], pt[0], pt[1]) >= 8) {
+        valid.push(pt);
+      }
+    }
+    if (rawLatLngs.length >= 2 && valid.length === 1) {
+      const last = rawLatLngs[rawLatLngs.length - 1];
+      if (Array.isArray(last) && Number.isFinite(Number(last[0])) && Number.isFinite(Number(last[1]))) {
+        valid.push([Number(Number(last[0]).toFixed(6)), Number(Number(last[1]).toFixed(6))]);
+      }
+    }
+    if (valid.length < 2) return [];
+
+    const totalLenM = polylineLengthMeters(valid);
+    if (totalLenM < 30) return [];
+
+    const spacingM = Math.max(
+      TRACE_ROUTE_MIN_SPACING_M,
+      Math.min(TRACE_ROUTE_MAX_SPACING_M, totalLenM / Math.max(1, TRACE_ROUTE_MAX_POINTS - 2))
+    );
+    const dp = douglasPeucker(valid, Math.max(6, spacingM * 0.18));
+
+    const spaced = [dp[0]];
+    for (let i = 1; i < dp.length - 1; i++) {
+      const prev = spaced[spaced.length - 1];
+      if (haversineMeters(prev[0], prev[1], dp[i][0], dp[i][1]) >= spacingM) {
+        spaced.push(dp[i]);
+      }
+    }
+    const last = dp[dp.length - 1];
+    const lastPrev = spaced[spaced.length - 1];
+    if (haversineMeters(lastPrev[0], lastPrev[1], last[0], last[1]) < 15 && spaced.length > 1) {
+      spaced[spaced.length - 1] = last;
+    } else {
+      spaced.push(last);
+    }
+
+    let finalPts = spaced;
+    if (spaced.length > TRACE_ROUTE_MAX_POINTS) {
+      finalPts = [spaced[0]];
+      const innerSlots = TRACE_ROUTE_MAX_POINTS - 2;
+      const step = (spaced.length - 2) / (innerSlots + 1);
+      for (let k = 1; k <= innerSlots; k++) {
+        const idx = Math.min(spaced.length - 2, Math.max(1, Math.round(k * step)));
+        finalPts.push(spaced[idx]);
+      }
+      finalPts.push(spaced[spaced.length - 1]);
+    }
+
+    return finalPts.map(pt => ({ lat: pt[0], lon: pt[1] }));
+  }
+
+  async function matchUnlockStrokeViaTraceRoute(rawLatLngs) {
+    const shape = prepareUnlockTraceShape(rawLatLngs);
+    if (shape.length < 2) return null;
+
+    const body = {
+      shape,
+      costing: 'auto',
+      shape_match: 'map_snap',
+      trace_options: { ...TRACE_ROUTE_OPTIONS },
+      directions_options: { units: 'kilometers', language: 'ja-JP' }
+    };
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), TRACE_ROUTE_TIMEOUT_MS);
+    try {
+      const res = await fetch(TRACE_ROUTE_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+      clearTimeout(timer);
+
+      if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`Valhalla trace_route HTTP ${res.status}: ${errText}`);
+      }
+
+      const data = await res.json();
+      if (!data.trip || !Array.isArray(data.trip.legs) || data.trip.legs.length === 0) {
+        throw new Error('Valhalla trace_route empty trip');
+      }
+
+      let allLatLngs = [];
+      data.trip.legs.forEach(leg => {
+        const coords = decodePolyline(leg.shape, 6);
+        if (allLatLngs.length > 0 && coords.length > 0) {
+          allLatLngs = allLatLngs.concat(coords.slice(1));
+        } else {
+          allLatLngs = allLatLngs.concat(coords);
+        }
+      });
+
+      return allLatLngs.length >= 2 ? allLatLngs : null;
+    } catch (err) {
+      clearTimeout(timer);
+      throw err;
+    }
+  }
+
   // --- 手書きストロークの3モード重み付け吸着＆Valhalla滑らか整形 ---
   async function matchHandStroke(rawLatLngs, rawMode, useHighways = false, zoom = 12) {
     const mode = normalizeHandMode(rawMode);
     if (!rawLatLngs || rawLatLngs.length < 2) {
       return { ok: false, reason: '描画線が短すぎます。もう少し長く描いてください。' };
+    }
+
+    // 解禁モードのみ Valhalla /trace_route マップマッチングを優先使用（失敗時は既存方式へフォールバック）
+    if (mode === 'unlock') {
+      try {
+        const traced = await matchUnlockStrokeViaTraceRoute(rawLatLngs);
+        if (traced && traced.length >= 2) {
+          return { ok: true, latlngs: traced, mode: 'unlock' };
+        }
+      } catch (traceErr) {
+        console.warn('[Routing] Valhalla trace_route failed, falling back to anchor route:', traceErr.message);
+      }
     }
 
     // 1. 最小限のアンカー点（始点・最大1〜2屈曲点・終点）へ徹底間引き

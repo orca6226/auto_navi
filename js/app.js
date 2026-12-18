@@ -284,6 +284,9 @@ window.App = (() => {
     if (wrap && num !== 3) {
       wrap.style.transform = 'rotate(0deg)';
     }
+    if (num !== 3 && !drawMode && map && map.dragging) {
+      map.dragging.enable();
+    }
 
     // ナビ画面（③・④）では解禁エリア円とスライダーを確実に非表示にする
     if (num !== 2) {
@@ -2560,7 +2563,8 @@ window.App = (() => {
       map,
       carLayerGroup,
       currentScreen,
-      isDrawingMode: !!drawMode
+      isDrawingMode: !!drawMode,
+      isAddingWaypoint: Boolean(addWpOnMapClick || navAddWpOnMapClick || pickMapTarget)
     })
   };
 })();
