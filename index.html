@@ -86,7 +86,7 @@
       <!-- ルーティング・地図設定 -->
       <div class="field-card option-card">
         <label class="toggle-row">
-          <span>🛣️ 高速道路・自動車専用道を使う</span>
+          <span>🛣️ 有料道路（高速道路）を使う</span>
           <input id="chk-use-highways" type="checkbox" onchange="App.onOptionChanged()" />
         </label>
         <div class="option-sub-row">
@@ -263,12 +263,12 @@
     </p>
     <div class="modal-btn-stack">
       <button class="btn-primary-large modal-btn orange" type="button" onclick="App.confirmStartDraw('major_no_hwy')">
-        <span>🟠 主要道路（高速禁止）</span>
-        <small class="modal-btn-sub">国道バイパス・一般国道優先（下道指定）</small>
+        <span>🟠 主要道路（有料回避）</span>
+        <small class="modal-btn-sub">国道バイパス・無料自専道・一般国道優先</small>
       </button>
       <button class="btn-primary-large modal-btn cyan-halo" type="button" onclick="App.confirmStartDraw('major_hwy')">
         <span>🩵 主要道路（高速優先）</span>
-        <small class="modal-btn-sub">高速道路・IC周辺へ優先吸着（白フチ水色線）</small>
+        <small class="modal-btn-sub">有料高速道路・本線へ優先吸着（白フチ水色線）</small>
       </button>
       <button class="btn-primary-large modal-btn green" type="button" onclick="App.confirmStartDraw('unlock')">
         <span>🟢 解禁モード（細街路OK）</span>
