@@ -9,6 +9,8 @@ window.Nav = (() => {
 
   let watchId = null;
   let simTimer = null;
+  let simSpeedMultiplier = 1;
+  let simDistM = 0;
   let isNavigating = false;
   let headingUp = true;
   let tempNorthUp = false;
@@ -26,17 +28,20 @@ window.Nav = (() => {
   let totalRouteM = 0;
   let closestRouteIdx = 0;
 
-  let lastAlertedStepIdx = -1;
+  let alerted150StepIdx = -1;
+  let alerted30StepIdx = -1;
   let offRouteStreak = 0;
   let hasPlayedRedAlert = false;
   let isAutoTurnZoomed = false;
   let activeZoomStepIdx = -1;
-  let turnZoomHoldUntilDistM = 0;
   let turnZoomHoldUntilTime = 0;
   let manualOverridePhase = null;
 
   const BASE_ZOOM = 15;
   const TURN_ZOOM = 17;
+  const SIM_STEP_ADVANCE_M = 25;
+  const SIM_BASE_INTERVAL_MS = 650;
+  const SIM_SPEED_STEPS = [1, 1.5, 2];
 
   // --- Web Audio API 2音チャイム（iOS Safari向け無音アンロック対応） ---
   function ensureAudioContext() {
@@ -67,26 +72,38 @@ window.Nav = (() => {
     if (!audioCtx) return;
 
     const now = audioCtx.currentTime;
-    const notes = type === 'yellow' ? [587.33, 880.00] : [392.00, 293.66];
-    notes.forEach((freq, idx) => {
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(freq, now + idx * 0.18);
-      gain.gain.setValueAtTime(0.001, now + idx * 0.18);
-      gain.gain.exponentialRampToValueAtTime(0.26, now + idx * 0.18 + 0.03);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.18 + 0.42);
-      osc.connect(gain);
-      gain.connect(audioCtx.destination);
-      osc.start(now + idx * 0.18);
-      osc.stop(now + idx * 0.18 + 0.45);
-    });
+    const isYellow = type === 'yellow';
+    const notes = isYellow ? [587.33, 880.00] : [392.00, 293.66];
+    const peakGain = isYellow ? 0.26 : 0.39; // 赤枠（ルート外れ）は従来の1.5倍
+    const repeatCount = isYellow ? 1 : 3;
+    const repeatIntervalSec = 0.72;
+
+    for (let r = 0; r < repeatCount; r++) {
+      const setStart = now + r * repeatIntervalSec;
+      notes.forEach((freq, idx) => {
+        const t = setStart + idx * 0.18;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, t);
+        gain.gain.setValueAtTime(0.001, t);
+        gain.gain.exponentialRampToValueAtTime(peakGain, t + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.42);
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        osc.start(t);
+        osc.stop(t + 0.45);
+      });
+    }
   }
 
   function toggleMute() {
     isMuted = !isMuted;
     const btn = document.getElementById('btn-mute');
-    if (btn) btn.textContent = isMuted ? '🔇 消音' : '🔔 音ON';
+    if (btn) {
+      btn.textContent = isMuted ? '🔇' : '🔔';
+      btn.setAttribute('aria-label', isMuted ? '消音中（タップで音ON）' : '音ON（タップで消音）');
+    }
     if (!isMuted) playChime('yellow');
   }
 
@@ -138,12 +155,12 @@ window.Nav = (() => {
       cumDistM.push(cumDistM[i - 1] + d);
     }
     totalRouteM = cumDistM.length > 0 ? cumDistM[cumDistM.length - 1] : 0;
-    lastAlertedStepIdx = -1;
+    alerted150StepIdx = -1;
+    alerted30StepIdx = -1;
     offRouteStreak = 0;
     hasPlayedRedAlert = false;
     isAutoTurnZoomed = false;
     activeZoomStepIdx = -1;
-    turnZoomHoldUntilDistM = 0;
     turnZoomHoldUntilTime = 0;
   }
 
@@ -190,12 +207,30 @@ window.Nav = (() => {
     });
   }
 
-  function updateCarAndRotation(map, carLayerGroup, screenNum, isDrawingMode) {
+  function computeCenteredTargetLatLng(map, lat, lng, shouldRotate, zoom) {
+    if (!shouldRotate || typeof map.project !== 'function' || typeof map.unproject !== 'function') {
+      return [lat, lng];
+    }
+    const stage = document.getElementById('map-stage');
+    const stageHeight = (stage && stage.clientHeight) || window.innerHeight || 812;
+    const offsetPx = stageHeight * 0.15;
+    const rad = (smoothedHeading * Math.PI) / 180;
+    const carPx = map.project([lat, lng], zoom);
+    const shifted = map.unproject(
+      [carPx.x + Math.sin(rad) * offsetPx, carPx.y - Math.cos(rad) * offsetPx],
+      zoom
+    );
+    return [shifted.lat, shifted.lng];
+  }
+
+  function updateCarAndRotation(map, carLayerGroup, screenNum, isDrawingMode, forceInvalidate = false) {
     if (!currentPos || !map || !carLayerGroup) return;
 
     const app = document.getElementById('app');
     const wrap = document.getElementById('map-rotate-wrap');
     const shouldRotate = screenNum === 3 && headingUp && !tempNorthUp && !isDrawingMode;
+    const hadHeadingUpClass = app.classList.contains('heading-up');
+    const needsInvalidate = forceInvalidate || hadHeadingUpClass !== shouldRotate || lastHeadingUpApplied !== shouldRotate;
 
     if (shouldRotate) {
       app.classList.add('heading-up');
@@ -205,7 +240,7 @@ window.Nav = (() => {
       wrap.style.transform = 'rotate(0deg)';
     }
 
-    if (lastHeadingUpApplied !== shouldRotate) {
+    if (needsInvalidate) {
       lastHeadingUpApplied = shouldRotate;
       map.invalidateSize({ animate: false });
     }
@@ -219,7 +254,13 @@ window.Nav = (() => {
     }
 
     if (screenNum === 3 || screenNum === 4) {
-      map.panTo([currentPos.lat, currentPos.lng], { animate: true, duration: 0.4 });
+      const zoom = typeof map.getZoom === 'function' ? map.getZoom() : BASE_ZOOM;
+      const targetCenter = computeCenteredTargetLatLng(map, currentPos.lat, currentPos.lng, shouldRotate, zoom);
+      if (needsInvalidate) {
+        map.setView(targetCenter, zoom, { animate: false });
+      } else {
+        map.panTo(targetCenter, { animate: true, duration: 0.4 });
+      }
     }
   }
 
@@ -250,11 +291,11 @@ window.Nav = (() => {
     manualOverridePhase = null;
     isAutoTurnZoomed = false;
     activeZoomStepIdx = -1;
-    turnZoomHoldUntilDistM = 0;
     turnZoomHoldUntilTime = 0;
     offRouteStreak = 0;
     hasPlayedRedAlert = false;
-    lastAlertedStepIdx = -1;
+    alerted150StepIdx = -1;
+    alerted30StepIdx = -1;
     lastHeadingUpApplied = null;
 
     if (activeLatLngs.length >= 2) {
@@ -272,8 +313,8 @@ window.Nav = (() => {
     };
 
     const ctx = window.App.getMapContext();
-    ctx.map.setView([currentPos.lat, currentPos.lng], BASE_ZOOM);
-    updateCarAndRotation(ctx.map, ctx.carLayerGroup, 3, false);
+    ctx.map.setView([currentPos.lat, currentPos.lng], BASE_ZOOM, { animate: false });
+    updateCarAndRotation(ctx.map, ctx.carLayerGroup, 3, false, true);
     evaluateProgress(currentPos.lat, currentPos.lng, currentPos.accuracy);
     startGpsWatch();
   }
@@ -284,6 +325,7 @@ window.Nav = (() => {
     manualOverridePhase = null;
     isAutoTurnZoomed = false;
     activeZoomStepIdx = -1;
+    turnZoomHoldUntilTime = 0;
     lastHeadingUpApplied = null;
     stopGpsWatch();
     stopSimDrive();
@@ -334,7 +376,12 @@ window.Nav = (() => {
     }
   }
 
-  function onNewPosition(lat, lng, rawHeading, speedMps, accuracy, isSim = false) {
+  function formatSimSpeedBadge() {
+    const label = simSpeedMultiplier === 2 ? '2倍' : `${simSpeedMultiplier.toFixed(1)}倍`;
+    return `デモ走行 ${label}`;
+  }
+
+  function onNewPosition(lat, lng, rawHeading, speedMps, accuracy, isSim = false, forceInvalidate = false) {
     if (!isNavigating) return;
 
     let routeLookaheadHeading = null;
@@ -378,12 +425,16 @@ window.Nav = (() => {
 
     const badge = document.getElementById('gps-badge');
     if (badge) {
-      const kmh = Math.round(effectiveSpeed * 3.6);
-      badge.textContent = simTimer ? `デモ走行 ${kmh}km/h` : `GPS ±${Math.round(accuracy || 0)}m / ${kmh}km/h`;
+      if (isSim || simTimer) {
+        badge.textContent = formatSimSpeedBadge();
+      } else {
+        const kmh = Math.round(effectiveSpeed * 3.6);
+        badge.textContent = `GPS ±${Math.round(accuracy || 0)}m / ${kmh}km/h`;
+      }
     }
 
     const ctx = window.App.getMapContext();
-    updateCarAndRotation(ctx.map, ctx.carLayerGroup, ctx.currentScreen, ctx.isDrawingMode);
+    updateCarAndRotation(ctx.map, ctx.carLayerGroup, ctx.currentScreen, ctx.isDrawingMode, forceInvalidate);
   }
 
   // --- ルート追従判定（通常 → 黄色接近 → 赤逸脱） ---
@@ -434,8 +485,8 @@ window.Nav = (() => {
       }
     }
 
-    // 2. 次の案内ステップ検索
-    let nextStepIdx = activeSteps.findIndex(s => s.distFromStartM > progressM - 10);
+    // 2. 次の案内ステップ検索（通過直後に切り替わるよう distFromStartM > progressM で判定）
+    let nextStepIdx = activeSteps.findIndex(s => s.distFromStartM > progressM);
     if (nextStepIdx < 0) nextStepIdx = activeSteps.length - 1;
     const nextStep = activeSteps[nextStepIdx] || {
       distFromStartM: totalRouteM,
@@ -466,27 +517,52 @@ window.Nav = (() => {
       remainEl.textContent = `${(remainM / 1000).toFixed(1)}km`;
     }
 
-    // 3. 曲がり角接近（300m以内）：黄色背景 ＋ 交差点通過後95m・9秒間まで拡大維持 ＋ 2音チャイム1回
+    // 3. 黄色枠（300m手前開始／通過直後解除）・自動ズーム（150m手前開始／通過後3秒解除）・チャイム（150m＆30m）
+    const nowMs = Date.now();
     const isFinalArrival = nextStep.action === '目的地に到着' && distToTurnM <= 150;
-    const isApproachingTurn = (distToTurnM <= 300 && distToTurnM > 0) || isFinalArrival;
+    const isApproachingYellow = (distToTurnM <= 300 && distToTurnM > 0) || isFinalArrival;
+    const isApproachingZoom = (distToTurnM <= 150 && distToTurnM > 0) || isFinalArrival;
 
-    if (isApproachingTurn) {
+    if (isApproachingYellow) {
       app.classList.add('nav-yellow');
-      activeZoomStepIdx = nextStepIdx;
-      turnZoomHoldUntilDistM = Math.max(turnZoomHoldUntilDistM, nextStep.distFromStartM + 95);
-      turnZoomHoldUntilTime = Math.max(turnZoomHoldUntilTime, Date.now() + 9000);
-
-      if (lastAlertedStepIdx !== nextStepIdx) {
-        playChime('yellow');
-        lastAlertedStepIdx = nextStepIdx;
-      }
     } else {
       app.classList.remove('nav-yellow');
     }
 
+    if (isApproachingZoom && alerted150StepIdx !== nextStepIdx) {
+      playChime('yellow');
+      alerted150StepIdx = nextStepIdx;
+      if (distToTurnM <= 30) {
+        alerted30StepIdx = nextStepIdx;
+      }
+    } else if (isApproachingZoom && distToTurnM <= 30 && alerted30StepIdx !== nextStepIdx) {
+      playChime('yellow');
+      alerted30StepIdx = nextStepIdx;
+    }
+
+    if (isApproachingZoom) {
+      if (activeZoomStepIdx !== nextStepIdx) {
+        activeZoomStepIdx = nextStepIdx;
+        turnZoomHoldUntilTime = 0;
+      }
+    } else if (activeZoomStepIdx !== -1) {
+      const activeStep = activeSteps[activeZoomStepIdx];
+      if (!activeStep) {
+        activeZoomStepIdx = -1;
+        turnZoomHoldUntilTime = 0;
+      } else if (progressM >= activeStep.distFromStartM) {
+        if (turnZoomHoldUntilTime === 0) {
+          turnZoomHoldUntilTime = nowMs + 3000;
+        }
+      } else if (activeStep.distFromStartM - progressM > 160) {
+        activeZoomStepIdx = -1;
+        turnZoomHoldUntilTime = 0;
+      }
+    }
+
     const shouldKeepTurnZoom =
-      isApproachingTurn ||
-      (activeZoomStepIdx !== -1 && (progressM < turnZoomHoldUntilDistM || Date.now() < turnZoomHoldUntilTime));
+      isApproachingZoom ||
+      (activeZoomStepIdx !== -1 && (turnZoomHoldUntilTime === 0 || nowMs < turnZoomHoldUntilTime));
 
     if (shouldKeepTurnZoom) {
       if (!isAutoTurnZoomed) {
@@ -499,7 +575,6 @@ window.Nav = (() => {
       ctx.map.setZoom(BASE_ZOOM);
       isAutoTurnZoomed = false;
       activeZoomStepIdx = -1;
-      turnZoomHoldUntilDistM = 0;
       turnZoomHoldUntilTime = 0;
     }
 
@@ -520,6 +595,7 @@ window.Nav = (() => {
       document.getElementById('s3-turn-sub').textContent = '通常走行中（白黒シンプル表示）';
       isAutoTurnZoomed = false;
       activeZoomStepIdx = -1;
+      turnZoomHoldUntilTime = 0;
       ctx.map.setZoom(BASE_ZOOM);
     } else if (phase === 'yellow') {
       window.App.goToScreen(3);
@@ -535,7 +611,46 @@ window.Nav = (() => {
     }
   }
 
-  // --- 室内走行デモ（自動GPSシミュレーション） ---
+  // --- 室内走行デモ（自動GPSシミュレーション・1.0/1.5/2倍速切替） ---
+  function runSimStep(isFirstStep = false) {
+    if (!isNavigating || activeLatLngs.length < 2) {
+      stopSimDrive();
+      return;
+    }
+    simDistM = isFirstStep
+      ? Math.min(totalRouteM, SIM_STEP_ADVANCE_M)
+      : Math.min(totalRouteM, simDistM + SIM_STEP_ADVANCE_M);
+
+    const posPt = getPointAtRouteDistance(simDistM) || activeLatLngs[0];
+    const lookaheadHeading = getLookaheadBearingOnRoute(simDistM, 45);
+    if (isFirstStep && typeof lookaheadHeading === 'number') {
+      smoothedHeading = lookaheadHeading;
+    }
+    onNewPosition(posPt[0], posPt[1], lookaheadHeading, 13.9, 5, true, isFirstStep);
+
+    if (simDistM >= totalRouteM) {
+      stopSimDrive();
+    }
+  }
+
+  function startSimTimer() {
+    if (simTimer) {
+      clearInterval(simTimer);
+      simTimer = null;
+    }
+    const intervalMs = Math.round(SIM_BASE_INTERVAL_MS / simSpeedMultiplier);
+    simTimer = setInterval(() => runSimStep(false), intervalMs);
+  }
+
+  function cycleSimSpeed() {
+    if (!simTimer) return; // 通常GPS測位時は無効
+    const idx = SIM_SPEED_STEPS.indexOf(simSpeedMultiplier);
+    simSpeedMultiplier = SIM_SPEED_STEPS[(idx + 1) % SIM_SPEED_STEPS.length];
+    const badge = document.getElementById('gps-badge');
+    if (badge) badge.textContent = formatSimSpeedBadge();
+    startSimTimer();
+  }
+
   function toggleSimDrive() {
     if (simTimer) {
       stopSimDrive();
@@ -547,29 +662,32 @@ window.Nav = (() => {
     }
 
     manualOverridePhase = null;
-    window.App.goToScreen(3);
+    if (!isNavigating) isNavigating = true;
+    const ctx = window.App ? window.App.getMapContext() : null;
+    if (ctx && ctx.currentScreen !== 3) {
+      window.App.goToScreen(3);
+    }
+
+    simSpeedMultiplier = 1;
+    simDistM = 0;
+
     const btn = document.getElementById('btn-sim-drive');
     if (btn) {
       btn.textContent = '■ 停止';
       btn.classList.add('running');
     }
+    const badge = document.getElementById('gps-badge');
+    if (badge) {
+      badge.classList.add('sim-active');
+      badge.textContent = formatSimSpeedBadge();
+    }
 
-    let simDistM = 0;
-    const stepAdvanceM = 25;
-
-    simTimer = setInterval(() => {
-      simDistM += stepAdvanceM;
-      if (simDistM >= totalRouteM) {
-        simDistM = totalRouteM;
-        stopSimDrive();
-      }
-      const posPt = getPointAtRouteDistance(simDistM) || activeLatLngs[0];
-      const lookaheadHeading = getLookaheadBearingOnRoute(simDistM, 45);
-      onNewPosition(posPt[0], posPt[1], lookaheadHeading, 13.9, 5, true);
-    }, 650);
+    startSimTimer();
+    runSimStep(true); // 開始直後の1ステップ目は待ち時間なく即時描画
   }
 
   function stopSimDrive() {
+    const wasRunning = Boolean(simTimer);
     if (simTimer) {
       clearInterval(simTimer);
       simTimer = null;
@@ -578,6 +696,13 @@ window.Nav = (() => {
     if (btn) {
       btn.textContent = '▶ 走行デモ';
       btn.classList.remove('running');
+    }
+    const badge = document.getElementById('gps-badge');
+    if (badge) {
+      badge.classList.remove('sim-active');
+      if (wasRunning && isNavigating) {
+        badge.textContent = 'GPS測位中...';
+      }
     }
   }
 
@@ -689,6 +814,7 @@ window.Nav = (() => {
     stop,
     setManualPhase,
     toggleSimDrive,
+    cycleSimSpeed,
     launchGoogleMapsRecovery,
     triggerFreeModeReroute,
     getCurrentPos: () => currentPos

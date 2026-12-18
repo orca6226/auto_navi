@@ -3,6 +3,10 @@
  * アプリ全体の状態管理、画面①〜④制御、Leaflet描画、手書きキャンバス、既存手書き線の自動分断・差し替え修正、LocalStorage保存
  */
 window.App = (() => {
+  const FEATURE_FLAGS = {
+    enableUnlockCircles: false // 将来復活させる場合は true に変更
+  };
+
   const DEFAULT_CENTER = [36.935, 137.502];
   const LAST_KEY = 'auto_navi_v3_last';
   const MEM_PREFIX = 'auto_navi_v3_mem_';
@@ -260,8 +264,19 @@ window.App = (() => {
 
   // --- 画面遷移 ---
   function goToScreen(num, skipAutoRender = false) {
+    const prevScreen = currentScreen;
     currentScreen = num;
+    if (num !== 3) {
+      closeNavMenu();
+    }
     const app = document.getElementById('app');
+
+    // 既に画面③の場合は heading-up クラスや回転を維持（走行デモ開始時のLeafletサイズズレ防止）
+    if (prevScreen === 3 && num === 3) {
+      app.classList.remove('nav-yellow');
+      return;
+    }
+
     app.classList.remove('mode-screen-1', 'mode-screen-2', 'mode-screen-3', 'mode-screen-4', 'nav-yellow', 'heading-up');
     app.classList.add(`mode-screen-${num}`);
 
@@ -285,12 +300,14 @@ window.App = (() => {
       drawHandRoutesOnly();
 
       setTimeout(() => {
-        map.invalidateSize();
+        map.invalidateSize({ animate: false });
         if (num === 2 && !skipAutoRender) {
           shouldFitBoundsNextRender = true;
           renderAllMapElements();
         } else if (num === 2) {
           updateScreen2ActionButton();
+        } else if (num === 3 && window.Nav && typeof window.Nav.refreshDisplay === 'function') {
+          window.Nav.refreshDisplay();
         }
       }, 60);
     }
@@ -875,13 +892,26 @@ window.App = (() => {
     }
   }
 
+  function syncUnlockCircleFeatureUI() {
+    const hintEl = document.getElementById('s2-hint-text');
+    if (hintEl) {
+      hintEl.innerHTML = FEATURE_FLAGS.enableUnlockCircles
+        ? '円タップ:半径調整<br>手書き線長押し:削除'
+        : '手書き線長押し:削除';
+    }
+  }
+
   function updateScreen2ActionButton() {
     const validPoints = getValidAllPoints();
-    const hasNg = validPoints.some(p => !p.connected);
+    if (!FEATURE_FLAGS.enableUnlockCircles) {
+      validPoints.forEach(p => { p.connected = true; });
+    }
+    const hasNg = FEATURE_FLAGS.enableUnlockCircles && validPoints.some(p => !p.connected);
     const statusEl = document.getElementById('s2-status-text');
     const startBtn = document.getElementById('btn-start-nav');
     if (!statusEl || !startBtn) return;
 
+    syncUnlockCircleFeatureUI();
     const needsCalc = isRouteDirty || !state.autoRouteLatLngs || state.autoRouteLatLngs.length < 2;
 
     if (isComputingRoute) {
@@ -910,7 +940,9 @@ window.App = (() => {
     }
 
     statusEl.style.color = '#16a34a';
-    statusEl.textContent = '✅ すべての解禁エリアが主要道と接続済み';
+    statusEl.textContent = FEATURE_FLAGS.enableUnlockCircles
+      ? '✅ すべての解禁エリアが主要道と接続済み'
+      : '✅ ルート計算済み';
     startBtn.disabled = false;
     startBtn.textContent = 'ナビ開始';
     startBtn.classList.remove('needs-calc');
@@ -918,6 +950,12 @@ window.App = (() => {
 
   async function checkCirclesConnectionOnly() {
     const validPoints = getValidAllPoints();
+    if (!FEATURE_FLAGS.enableUnlockCircles) {
+      validPoints.forEach(p => { p.connected = true; });
+      drawCirclesAndMarkersOnly(validPoints);
+      updateScreen2ActionButton();
+      return;
+    }
     const useHighways = Boolean(state.options && state.options.useHighways === true);
     await Routing.checkAllPointsMajorConnection(validPoints, useHighways);
     drawCirclesAndMarkersOnly(validPoints);
@@ -958,7 +996,10 @@ window.App = (() => {
     markerLayerGroup.clearLayers();
 
     const validPoints = (allPoints || []).filter(hasValidCoords);
-    const hideCircles = Boolean(pickMapTarget || addWpOnMapClick);
+    if (!FEATURE_FLAGS.enableUnlockCircles) {
+      validPoints.forEach(p => { p.connected = true; });
+    }
+    const hideCircles = !FEATURE_FLAGS.enableUnlockCircles || Boolean(pickMapTarget || addWpOnMapClick);
 
     if (currentScreen === 2 && !hideCircles) {
       validPoints.forEach(pt => {
@@ -1150,7 +1191,11 @@ window.App = (() => {
 
     try {
       const useHighways = Boolean(state.options && state.options.useHighways === true);
-      await Routing.checkAllPointsMajorConnection(allPoints, useHighways);
+      if (FEATURE_FLAGS.enableUnlockCircles) {
+        await Routing.checkAllPointsMajorConnection(allPoints, useHighways);
+      } else {
+        allPoints.forEach(p => { p.connected = true; });
+      }
       drawCirclesAndMarkersOnly(allPoints);
 
       const routeRes = await Routing.computeMainRoute(state);
@@ -1194,6 +1239,7 @@ window.App = (() => {
 
   map.on('click', (e) => {
     closeRadiusPopup();
+    closeNavMenu();
 
     if (pickMapTarget) {
       const pt = findPointById(pickMapTarget);
@@ -1286,7 +1332,7 @@ window.App = (() => {
 
   // --- 解禁エリア円 個別スライダー ---
   function openRadiusPopup(pt) {
-    if (currentScreen !== 2) return;
+    if (!FEATURE_FLAGS.enableUnlockCircles || currentScreen !== 2) return;
     selectedCirclePointId = pt.id;
     document.getElementById('radius-popup-title').textContent = pt.name;
     document.getElementById('radius-slider').value = pt.radius;
@@ -1308,7 +1354,7 @@ window.App = (() => {
   }
 
   function onRadiusSliderChange(val) {
-    if (!selectedCirclePointId || currentScreen !== 2) return;
+    if (!FEATURE_FLAGS.enableUnlockCircles || !selectedCirclePointId || currentScreen !== 2) return;
     const pt = findPointById(selectedCirclePointId);
     if (!pt) return;
     pt.radius = Number(val);
@@ -2404,6 +2450,26 @@ window.App = (() => {
     goToScreen(2);
   }
 
+  function closeNavMenu() {
+    const dd = document.getElementById('nav-menu-dropdown');
+    const btn = document.getElementById('btn-nav-menu');
+    if (dd) dd.style.display = 'none';
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleNavMenu() {
+    if (currentScreen !== 3) {
+      closeNavMenu();
+      return;
+    }
+    const dd = document.getElementById('nav-menu-dropdown');
+    const btn = document.getElementById('btn-nav-menu');
+    if (!dd) return;
+    const isOpen = dd.style.display !== 'none';
+    dd.style.display = isOpen ? 'none' : 'flex';
+    if (btn) btn.setAttribute('aria-expanded', isOpen ? 'false' : 'true');
+  }
+
   function toggleTestSimBar() {
     const panel = document.getElementById('test-sim-container');
     const app = document.getElementById('app');
@@ -2439,6 +2505,11 @@ window.App = (() => {
     }
   });
 
+  document.addEventListener('click', () => {
+    closeNavMenu();
+  });
+
+  syncUnlockCircleFeatureUI();
   renderScreen1Lists();
   setCurrentLocationAsStart(true);
 
@@ -2480,6 +2551,8 @@ window.App = (() => {
     openJartic,
     startNavigation,
     stopNavigation,
+    toggleNavMenu,
+    closeNavMenu,
     toggleTestSimBar,
     redrawRoutePolylineOnly,
     getState: () => state,
