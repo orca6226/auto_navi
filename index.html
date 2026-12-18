@@ -141,23 +141,34 @@
       <button class="tl-btn orange-outline" type="button" onclick="App.openDrawModeModal('screen2')">＋ 経由ルート</button>
     </div>
 
-    <!-- 画面②・③ 右上：[交通状況] [TomTom] [JARTIC]（画面④では自動非表示） -->
+    <!-- 画面②・③ 右上（画面②: 交通状況/TomTom/JARTIC縦並び、画面③: TomTom/音/メニュー横並び、画面④: 非表示） -->
     <div id="top-right-tools">
-      <button id="btn-traffic-gmap" class="tr-btn" type="button" onclick="App.openGoogleMapsTraffic()">
+      <button id="btn-traffic-gmap" class="tr-btn s2-only-tr" type="button" onclick="App.openGoogleMapsTraffic()">
         🚦<span class="tr-label">交通状況</span>
       </button>
-      <button id="btn-tomtom-toggle" class="tr-btn" type="button" onclick="App.handleTomTomButton()">
+      <button id="btn-tomtom-toggle" class="tr-btn" type="button" onclick="App.handleTomTomButton()" aria-label="TomTom渋滞表示">
         🛰️<span class="tr-label">TomTom</span>
       </button>
-      <button class="tr-btn" type="button" onclick="App.openJartic()">
+      <button id="btn-jartic" class="tr-btn s2-only-tr" type="button" onclick="App.openJartic()">
         🚧<span class="tr-label">JARTIC</span>
       </button>
+      <button id="btn-mute" class="tr-btn s3-only-tr" type="button" onclick="Nav.toggleMute()" aria-label="音ON（タップで消音）" title="音声切替">
+        🔔
+      </button>
+      <button id="btn-nav-menu" class="tr-btn s3-only-tr" type="button" onclick="event.stopPropagation(); App.toggleNavMenu()" aria-label="メニュー" aria-expanded="false" title="メニュー">
+        ☰
+      </button>
+      <div id="nav-menu-dropdown" class="nav-menu-dropdown" style="display:none;" onclick="event.stopPropagation()">
+        <button class="nav-menu-item" type="button" onclick="App.closeNavMenu(); App.openGoogleMapsTraffic()">🚦 交通状況</button>
+        <button class="nav-menu-item" type="button" onclick="App.closeNavMenu(); App.openJartic()">🚧 JARTIC</button>
+        <button class="nav-menu-item" type="button" onclick="App.closeNavMenu(); App.toggleTestSimBar()">🧪 テストバー開閉</button>
+      </div>
     </div>
 
-    <!-- 画面③ 左上：ヘディングアップ / 北上切替 ＆ 速度/GPS状態 -->
+    <!-- 画面③ 左上：ヘディングアップ / 北上切替 ＆ 速度/GPS状態（デモ中はタップで倍率切替） -->
     <div id="s3-top-left-status">
       <button id="btn-heading-mode" class="tl-btn compact" type="button" onclick="Nav.toggleHeadingMode()">🧭 進行方向上</button>
-      <div id="gps-badge" class="gps-status-pill">GPS待機中</div>
+      <div id="gps-badge" class="gps-status-pill" onclick="Nav.cycleSimSpeed()">GPS待機中</div>
     </div>
 
     <!-- 画面③ 左下：[＋ 経由地] [＋ 経由ルート]（画面④では自動非表示） -->
@@ -186,11 +197,11 @@
     <div id="s2-bottom-dock">
       <div class="s2-summary-row">
         <div>
-          <div class="s2-status-line" id="s2-status-text">✅ すべての解禁エリアが主要道と接続済み</div>
+          <div class="s2-status-line" id="s2-status-text">📝 ルート計算待ち</div>
           <div class="s2-metrics-line" id="s2-route-metrics">距離 -- km ／ 約 --分</div>
           <div class="s2-engine-line" id="s2-engine-badge">探索エンジン: 待機中</div>
         </div>
-        <span class="s2-hint-text">円タップ:半径調整<br>手書き線長押し:削除</span>
+        <span class="s2-hint-text" id="s2-hint-text">手書き線長押し:削除</span>
       </div>
       <button id="btn-start-nav" class="btn-start-nav" type="button" onclick="App.handleScreen2PrimaryButton()">
         ナビ開始
@@ -209,19 +220,22 @@
         </div>
       </div>
 
-      <!-- 画面③：特大の案内枠 -->
-      <div id="s3-turn-box">
-        <div class="turn-left">
-          <div class="turn-big-text" id="s3-turn-main">案内準備中</div>
-          <div class="turn-sub-text" id="s3-turn-sub">主要道路優先ルート</div>
+      <!-- 画面③：距離案内枠 ＋ コンパクト終了ボタン（横並び） -->
+      <div id="s3-main-row" class="s3-main-row">
+        <div id="s3-turn-box">
+          <div class="turn-left">
+            <div class="turn-big-text" id="s3-turn-main">案内準備中</div>
+            <div class="turn-sub-text" id="s3-turn-sub">主要道路優先ルート</div>
+          </div>
+          <div class="turn-right">
+            <div class="turn-remain-label">残り</div>
+            <div class="turn-remain-val" id="s3-remain">--km</div>
+          </div>
         </div>
-        <div class="turn-right">
-          <div class="turn-remain-label">残り</div>
-          <div class="turn-remain-val" id="s3-remain">--km</div>
-        </div>
+        <button class="btn-end-nav btn-end-nav-compact" type="button" onclick="App.stopNavigation()">終了</button>
       </div>
 
-      <!-- 画面④：緊急復帰ボタン枠（画面③の案内枠と完全同位置・同サイズ） -->
+      <!-- 画面④：緊急復帰ボタン枠 ＋ 終了ボタン -->
       <div id="s4-recover-box">
         <button class="btn-gmap-huge" type="button" onclick="Nav.launchGoogleMapsRecovery()">
           Googleマップ
@@ -233,10 +247,7 @@
         </button>
       </div>
 
-      <!-- 最下部：[消音] [テスト開閉] [終了] -->
-      <div class="s34-footer-row">
-        <button id="btn-mute" class="btn-mute-mini" type="button" onclick="Nav.toggleMute()">🔔 音ON</button>
-        <button id="btn-toggle-sim" class="btn-mute-mini" type="button" onclick="App.toggleTestSimBar()">🧪</button>
+      <div class="s4-footer-row">
         <button class="btn-end-nav" type="button" onclick="App.stopNavigation()">終了</button>
       </div>
     </div>
