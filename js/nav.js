@@ -86,10 +86,10 @@ window.Nav = (() => {
 
     const now = audioCtx.currentTime;
     const isYellow = type === 'yellow';
-    const notes = isYellow ? [587.33, 880.00] : [392.00, 293.66];
-    const peakGain = isYellow ? 0.26 : 0.39; // 赤枠（ルート外れ）は従来の1.5倍
-    const repeatCount = isYellow ? 1 : 3;
-    const repeatIntervalSec = 0.72;
+    const notes = isYellow ? [392.00, 293.66] : [587.33, 880.00];
+    const peakGain = isYellow ? 0.65 : 0.85;
+    const repeatCount = isYellow ? 2 : 3;
+    const repeatIntervalSec = isYellow ? 0.55 : 0.72;
 
     for (let r = 0; r < repeatCount; r++) {
       const setStart = now + r * repeatIntervalSec;
@@ -97,7 +97,7 @@ window.Nav = (() => {
         const t = setStart + idx * 0.18;
         const osc = audioCtx.createOscillator();
         const gain = audioCtx.createGain();
-        osc.type = 'sine';
+        osc.type = 'triangle';
         osc.frequency.setValueAtTime(freq, t);
         gain.gain.setValueAtTime(0.001, t);
         gain.gain.exponentialRampToValueAtTime(peakGain, t + 0.03);
