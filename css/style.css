@@ -56,7 +56,7 @@ body, html {
   display: flex;
   flex-direction: column;
   height: 100%;
-  padding: calc(var(--safe-top) + 8px) 12px calc(var(--safe-bottom) + 10px);
+  padding: calc(var(--safe-top) + 32px) 12px calc(var(--safe-bottom) + 10px);
   background: #f9fafb;
   z-index: 20;
 }
@@ -646,15 +646,17 @@ body, html {
   box-shadow: 0 2px 10px rgba(22, 163, 74, 0.45);
 }
 
-/* 手書きアンカー点の進行方向マーク（タップ領域 40x40px） */
+/* 手書きアンカー点の進行方向マーク（タップ領域 40x40px・3状態区別） */
 .anchor-dir-hit {
   width: 40px;
   height: 40px;
+  border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
   touch-action: manipulation;
+  box-sizing: border-box;
 }
 
 .anchor-dir-svg {
@@ -662,8 +664,26 @@ body, html {
   transition: transform 0.14s ease-out;
 }
 
+/* 状態2: 反転予約中（180°逆向き・赤塗り＋黄フチ＋強調リング） */
+.anchor-dir-hit.is-reversed {
+  background: rgba(220, 38, 38, 0.24);
+  border: 2.5px solid #facc15;
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.55), 0 0 10px rgba(250, 204, 21, 0.95);
+}
+
 .anchor-dir-hit.is-reversed .anchor-dir-svg {
-  filter: drop-shadow(0 0 6px rgba(250, 204, 21, 0.9)) drop-shadow(0 2px 4px rgba(0, 0, 0, 0.5));
+  filter: drop-shadow(0 0 6px rgba(250, 204, 21, 0.95)) drop-shadow(0 2px 4px rgba(0, 0, 0, 0.55));
+}
+
+/* 状態3: 元の向きへ戻した再吸着予約中（元向き・モード色塗り＋黄フチ＋太めの黄色発光リング） */
+.anchor-dir-hit.is-resnap-pending {
+  background: rgba(250, 204, 21, 0.26);
+  border: 3px solid #facc15;
+  box-shadow: 0 0 0 2px rgba(17, 24, 39, 0.35), 0 0 12px rgba(250, 204, 21, 1);
+}
+
+.anchor-dir-hit.is-resnap-pending .anchor-dir-svg {
+  filter: drop-shadow(0 0 7px rgba(250, 204, 21, 1)) drop-shadow(0 2px 4px rgba(0, 0, 0, 0.5));
 }
 
 /* 左右の上部ボタン群（3段）と重ならない高さに配置 */
@@ -1330,6 +1350,7 @@ body, html {
   box-shadow: 0 0 0 2px #0891b2, 0 4px 10px rgba(6, 182, 212, 0.32);
 }
 .modal-btn.green { background: #16a34a; color: #ffffff; }
+.modal-btn.teal { background: #0d9488; color: #ffffff; }
 .modal-btn.blue { background: #2563eb; color: #ffffff; }
 .modal-btn.dark { background: #111827; color: #ffffff; }
 
