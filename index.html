@@ -125,11 +125,13 @@
     <div id="red-emergency-backdrop"></div>
     <canvas id="draw-canvas"></canvas>
 
-    <!-- 手書きモード／地図指定モード中の上部バナー -->
+    <!-- 手書きモード／地図指定モード中の上部バナー（2段構成） -->
     <div id="draw-banner">
       <span id="draw-mode-text">指で経由ルートをなぞって離す</span>
       <div class="draw-banner-actions">
-        <button id="btn-rect-erase" class="mini-action-btn compact rect-erase-btn" type="button" style="display:none;" onclick="App.toggleRectEraseMode()">⬜ 範囲修正</button>
+        <button id="btn-draw-pen" class="mini-action-btn compact draw-pen-btn" type="button" style="display:none;" onclick="App.setDrawSubMode('draw')">✏️ 手書き</button>
+        <button id="btn-rect-erase" class="mini-action-btn compact rect-erase-btn" type="button" style="display:none;" onclick="App.setDrawSubMode('erase')">⬜ 範囲修正</button>
+        <button id="btn-draw-commit" class="mini-action-btn compact draw-commit-btn" type="button" style="display:none;" onclick="App.handleDrawBannerPrimaryAction()">完了</button>
         <button id="btn-draw-cancel" class="mini-action-btn compact" type="button" onclick="App.cancelInteractiveMode()">中止</button>
       </div>
     </div>
