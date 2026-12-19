@@ -63,7 +63,10 @@
       <div class="field-card">
         <div class="field-label-row">
           <span><span class="dot-badge" style="background:#dc2626;">目</span>目的地</span>
-          <button class="mini-action-btn compact" type="button" onclick="App.pickPointOnMap('dest')">🗺️ 地図指定</button>
+          <div class="mini-btn-group">
+            <button class="mini-action-btn compact" type="button" onclick="App.pasteGoogleMapsDest()">📋 貼付</button>
+            <button class="mini-action-btn compact" type="button" onclick="App.pickPointOnMap('dest')">🗺️ 地図指定</button>
+          </div>
         </div>
         <div class="input-row">
           <input id="input-dest-name" class="text-input" type="text" placeholder="目的地（住所・施設名）を入力" />
@@ -117,6 +120,8 @@
     </div>
 
     <div id="yellow-approach-backdrop"></div>
+    <div id="green-arrival-backdrop"></div>
+    <div id="orange-crossing-backdrop"></div>
     <div id="red-emergency-backdrop"></div>
     <canvas id="draw-canvas"></canvas>
 
