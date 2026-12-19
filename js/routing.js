@@ -1694,6 +1694,196 @@ window.Routing = (() => {
     }
   }
 
+  // --- 反転予約されたアンカーを反対車線へ載せ替えて再ルート計算 ---
+  async function resnapAndRerouteHandAnchors(anchors, rawMode, baseUseHighways = false, zoom = 13) {
+    const mode = normalizeHandMode(rawMode);
+    if (mode !== 'major_hwy' && mode !== 'major_no_hwy') {
+      return { ok: false, reason: '向き反転再計算は高速限定および主要道路（有料回避）モードのみ対応しています。' };
+    }
+    if (!Array.isArray(anchors) || anchors.length < 2) {
+      return { ok: false, reason: '再計算に必要なアンカー点が不足しています。' };
+    }
+
+    const searchRadiusM = 280;
+    const snapRegex = mode === 'major_hwy' ? 'motorway' : `motorway|${MAJOR_HIGHWAYS_NO_HWY}`;
+    const maxOnewayAngle = mode === 'major_hwy' ? 78 : MAX_ONEWAY_SNAP_ANGLE_DEG;
+
+    const pendingTargets = anchors.filter(
+      a => a && a.pendingReverse === true && Number.isFinite(Number(a.lat)) && Number.isFinite(Number(a.lng))
+    );
+
+    let ways = [];
+    if (pendingTargets.length > 0) {
+      const aroundQueries = pendingTargets
+        .map(a => `way(around:${searchRadiusM},${Number(a.lat).toFixed(5)},${Number(a.lng).toFixed(5)})["highway"~"^(${snapRegex})$"]["access"!~"^(private|no)$"];`)
+        .join('\n');
+      const query = `[out:json][timeout:5];(\n${aroundQueries}\n);out tags geom;`;
+      try {
+        const data = await fetchOverpass(query, OVERPASS_SNAP_TIMEOUT_MS, OVERPASS_SNAP_MAX_ATTEMPTS);
+        ways = (data.elements || []).filter(el => {
+          if (el.type !== 'way' || !Array.isArray(el.geometry) || el.geometry.length < 2) return false;
+          return !isNarrowOrRestrictedRoad(el.tags, { allowTightFreeMode: false });
+        });
+      } catch (err) {
+        console.warn('[Routing] resnapAndRerouteHandAnchors Overpass failed, delegating to Valhalla heading:', err.message);
+        ways = [];
+      }
+    }
+
+    let updatedAnchors = anchors.map(rawA => {
+      const aLat = Number(rawA.lat);
+      const aLng = Number(rawA.lng);
+      const baseHeading = Number.isFinite(Number(rawA.heading)) ? Number(rawA.heading) : 0;
+
+      if (rawA.pendingReverse !== true) {
+        return {
+          lat: Number(aLat.toFixed(6)),
+          lng: Number(aLng.toFixed(6)),
+          heading: ((baseHeading % 360) + 360) % 360,
+          highway: rawA.highway || '',
+          snapped: Boolean(rawA.snapped),
+          isFiller: Boolean(rawA.isFiller),
+          pendingReverse: false
+        };
+      }
+
+      const targetHeading = ((baseHeading + 180) % 360 + 360) % 360;
+      let bestScore = Infinity;
+      let bestMatch = null;
+
+      for (const w of ways) {
+        const tags = w.tags || {};
+        const hw = tags.highway;
+        if (mode === 'major_no_hwy' && (hw === 'motorway_link' || tags.toll === 'yes')) continue;
+        if (mode === 'major_hwy' && hw !== 'motorway') continue;
+
+        const oneway = tags.oneway;
+        const isRoundabout = tags.junction === 'roundabout';
+        const isImplicitOneway = (hw === 'motorway' || hw === 'motorway_link') && oneway !== 'no' && oneway !== '-1';
+        const forwardOnly = oneway === 'yes' || oneway === '1' || oneway === 'true' || isRoundabout || isImplicitOneway;
+        const reverseOnly = oneway === '-1';
+
+        for (let i = 0; i < w.geometry.length - 1; i++) {
+          const gA = w.geometry[i];
+          const gB = w.geometry[i + 1];
+          const seg = pointToSegmentMeters(aLat, aLng, gA.lat, gA.lon, gB.lat, gB.lon);
+          if (seg.dist > searchRadiusM) continue;
+
+          const rankCost = computeWeightedSnapCost(seg.dist, hw, mode);
+          if (!Number.isFinite(rankCost)) continue;
+
+          const segBearingFwd = bearingDeg(gA.lat, gA.lon, gB.lat, gB.lon);
+          const segBearingRev = (segBearingFwd + 180) % 360;
+
+          let travelBearing = segBearingFwd;
+          let angDiff = 0;
+
+          if (forwardOnly) {
+            travelBearing = segBearingFwd;
+            angDiff = Math.abs(angleDiffDeg(targetHeading, travelBearing));
+            if (angDiff > maxOnewayAngle) continue;
+          } else if (reverseOnly) {
+            travelBearing = segBearingRev;
+            angDiff = Math.abs(angleDiffDeg(targetHeading, travelBearing));
+            if (angDiff > maxOnewayAngle) continue;
+          } else {
+            const dFwd = Math.abs(angleDiffDeg(targetHeading, segBearingFwd));
+            const dRev = Math.abs(angleDiffDeg(targetHeading, segBearingRev));
+            if (dFwd <= dRev) {
+              travelBearing = segBearingFwd;
+              angDiff = dFwd;
+            } else {
+              travelBearing = segBearingRev;
+              angDiff = dRev;
+            }
+            if (angDiff > maxOnewayAngle) continue;
+          }
+
+          // targetHeading との方向一致度と距離を重視して反対車線を選択
+          const dirPenalty = angDiff <= 25 ? angDiff * 1.2 : 30 + (angDiff - 25) * 4.2;
+          const totalScore = seg.dist + rankCost * 0.5 + dirPenalty;
+
+          if (totalScore < bestScore) {
+            bestScore = totalScore;
+            bestMatch = {
+              lat: Number(seg.projLat.toFixed(6)),
+              lng: Number(seg.projLng.toFixed(6)),
+              heading: travelBearing,
+              highway: hw,
+              snapped: true,
+              isFiller: Boolean(rawA.isFiller),
+              pendingReverse: false
+            };
+          }
+        }
+      }
+
+      if (bestMatch) {
+        return bestMatch;
+      }
+
+      // Overpass失敗・該当なし時は現在座標のまま targetHeading で Valhalla の heading スナップへ委譲
+      return {
+        lat: Number(aLat.toFixed(6)),
+        lng: Number(aLng.toFixed(6)),
+        heading: targetHeading,
+        highway: rawA.highway || '',
+        snapped: false,
+        isFiller: Boolean(rawA.isFiller),
+        pendingReverse: false
+      };
+    });
+
+    // 4. 線全体の逆転自動補正：始点→終点の直線方位 chordBearing に対し過半数（2点なら両方）が110度超の逆向きなら並び順を反転
+    if (updatedAnchors.length >= 2) {
+      const firstA = updatedAnchors[0];
+      const lastA = updatedAnchors[updatedAnchors.length - 1];
+      if (haversineMeters(firstA.lat, firstA.lng, lastA.lat, lastA.lng) >= 5) {
+        const chordBearing = bearingDeg(firstA.lat, firstA.lng, lastA.lat, lastA.lng);
+        let reverseCount = 0;
+        for (const a of updatedAnchors) {
+          if (Math.abs(angleDiffDeg(chordBearing, a.heading)) > 110) {
+            reverseCount++;
+          }
+        }
+        if (reverseCount > updatedAnchors.length / 2) {
+          updatedAnchors = [...updatedAnchors].reverse();
+        }
+      }
+    }
+
+    const cleanedAnchors = updatedAnchors.map(a => ({
+      lat: a.lat,
+      lng: a.lng,
+      heading: a.heading,
+      highway: a.highway || '',
+      snapped: Boolean(a.snapped),
+      isFiller: Boolean(a.isFiller),
+      pendingReverse: false
+    }));
+
+    // 5. 更新後のアンカー配列で Valhalla 再計算
+    try {
+      const valRes = await routeHandAnchorsViaValhalla(cleanedAnchors, mode, baseUseHighways, 0);
+      if (valRes && Array.isArray(valRes.latlngs) && valRes.latlngs.length >= 2) {
+        return {
+          ok: true,
+          latlngs: valRes.latlngs,
+          anchors: cleanedAnchors
+        };
+      }
+      return { ok: false, reason: '反転した向きでのルート再計算に失敗しました。' };
+    } catch (err) {
+      console.warn('[Routing] resnapAndRerouteHandAnchors Valhalla failed:', err.message);
+      return {
+        ok: false,
+        reason: mode === 'major_hwy'
+          ? '反対車線の高速道路ルート再計算に失敗しました。向きマークの設定をご確認ください。'
+          : '反対方向の主要道路ルート再計算に失敗しました。向きマークの設定をご確認ください。'
+      };
+    }
+  }
+
   // --- 手書きストロークの3モード重み付け吸着＆Valhalla滑らか整形 ---
   async function matchHandStroke(rawLatLngs, rawMode, useHighways = false, zoom = 12) {
     const mode = normalizeHandMode(rawMode);
@@ -1706,7 +1896,7 @@ window.Routing = (() => {
       try {
         const traced = await matchUnlockStrokeViaTraceRoute(rawLatLngs);
         if (traced && traced.length >= 2) {
-          return { ok: true, latlngs: traced, mode: 'unlock' };
+          return { ok: true, latlngs: traced, mode: 'unlock', anchors: [] };
         }
       } catch (traceErr) {
         console.warn('[Routing] Valhalla trace_route failed, falling back to anchor route:', traceErr.message);
@@ -1742,6 +1932,7 @@ window.Routing = (() => {
       const valRes = await routeHandAnchorsViaValhalla(snappedAnchors, mode, useHighways, 0);
       if (valRes && Array.isArray(valRes.latlngs) && valRes.latlngs.length >= 2) {
         let bestLatLngs = valRes.latlngs;
+        let usedAnchors = snappedAnchors;
         if ((mode === 'major_hwy' || mode === 'major_no_hwy') && snappedAnchors.length >= 3) {
           const rawLen = polylineLengthMeters(rawLatLngs);
           const matchedLen = polylineLengthMeters(bestLatLngs);
@@ -1753,6 +1944,7 @@ window.Routing = (() => {
                 const retryLen = polylineLengthMeters(retryRes.latlngs);
                 if (retryLen < matchedLen * 0.85) {
                   bestLatLngs = retryRes.latlngs;
+                  usedAnchors = twoPtAnchors;
                 }
               }
             } catch (loopRetryErr) {
@@ -1760,7 +1952,18 @@ window.Routing = (() => {
             }
           }
         }
-        return { ok: true, latlngs: bestLatLngs, mode };
+        const outAnchors = mode === 'unlock'
+          ? []
+          : usedAnchors.map(a => ({
+              lat: a.lat,
+              lng: a.lng,
+              heading: a.heading,
+              highway: a.highway || '',
+              snapped: Boolean(a.snapped),
+              isFiller: Boolean(a.isFiller),
+              pendingReverse: false
+            }));
+        return { ok: true, latlngs: bestLatLngs, mode, anchors: outAnchors };
       }
     } catch (valErr) {
       console.warn('[Routing] Valhalla hand-anchor routing failed, falling back to OSRM:', valErr.message);
@@ -1772,7 +1975,7 @@ window.Routing = (() => {
         const osrmPts = snappedAnchors.map(a => [a.lat, a.lng]);
         const osrmRes = await routeViaOSRM(osrmPts, zoom, true);
         if (osrmRes && osrmRes.latlngs && osrmRes.latlngs.length >= 2) {
-          return { ok: true, latlngs: osrmRes.latlngs, mode };
+          return { ok: true, latlngs: osrmRes.latlngs, mode, anchors: [] };
         }
       } catch (oErr) {}
     }
@@ -2093,6 +2296,7 @@ window.Routing = (() => {
     computeFreeReroute,
     computeTransitionBridge,
     reconnectSplitSegment,
+    resnapAndRerouteHandAnchors,
     matchHandStroke,
     buildTurnSteps,
     fetchLevelCrossingsAlongRoute,

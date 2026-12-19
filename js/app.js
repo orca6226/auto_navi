@@ -63,11 +63,21 @@ window.App = (() => {
   let isResolvingScreen1 = false;
   let isRouteDirty = false;
   let routeCalcGeneration = 0;
+  let uidSeq = 0;
+  function nextUid(prefix) {
+    uidSeq = (uidSeq + 1) % 1000000;
+    return `${prefix}_${Date.now()}_${uidSeq}`;
+  }
   const lastSearchedQueryByTarget = {};
 
-  // --- 手書きモード・範囲修正モード状態 ---
+  // --- 手書きモード・範囲修正モード・保留キュー状態 ---
   let drawOriginScreen = 'screen2';
   let drawMode = null;
+  let drawSubMode = null; // 'draw' | 'erase' | 'inspect' | null
+  let pendingDraftStrokes = []; // { id, mode, rawLatLngs, zoom }
+  let pendingEraseRects = [];   // { id, bbox, zoom }
+  let showAnchorMarkers = false;
+  let isCommittingDrawChanges = false;
   let isDrawing = false;
   let rawPixelPoints = [];
   let isRectEraseMode = false;
@@ -80,6 +90,10 @@ window.App = (() => {
   map.getPane('autoRoutePane').style.zIndex = '410';
   map.createPane('handRoutePane');
   map.getPane('handRoutePane').style.zIndex = '430';
+  map.createPane('draftPane');
+  map.getPane('draftPane').style.zIndex = '445';
+  map.createPane('anchorMarkerPane');
+  map.getPane('anchorMarkerPane').style.zIndex = '620';
 
   L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png', {
     attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank" rel="noopener">地理院タイル（淡色地図）</a>',
@@ -92,6 +106,8 @@ window.App = (() => {
   const markerLayerGroup = L.layerGroup().addTo(map);
   const autoRouteLayerGroup = L.layerGroup().addTo(map);
   const handRouteLayerGroup = L.layerGroup().addTo(map);
+  const draftLayerGroup = L.layerGroup().addTo(map);
+  const anchorMarkerLayerGroup = L.layerGroup().addTo(map);
   const carLayerGroup = L.layerGroup().addTo(map);
 
   function normalizeMode(rawMode) {
@@ -134,13 +150,54 @@ window.App = (() => {
     return out;
   }
 
-  // 手書きルートオブジェクトの正規化（旧 mode:'major'/'free' 互換 ＆ 区間別 segments 構造の維持）
-  function rebuildHandRouteFlattened(hr) {
+  function normalizeSegmentAnchors(anchors, rawMode, { resetPendingReverse = false } = {}) {
+    const mode = normalizeMode(rawMode);
+    if (mode !== 'major_hwy' && mode !== 'major_no_hwy') return [];
+    if (!Array.isArray(anchors)) return [];
+    const out = [];
+    for (const a of anchors) {
+      if (!a) continue;
+      const lat = Number(a.lat);
+      const lng = Number(a.lng);
+      const heading = Number.isFinite(Number(a.heading)) ? Number(a.heading) : 0;
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      out.push({
+        lat: Number(lat.toFixed(6)),
+        lng: Number(lng.toFixed(6)),
+        heading: ((heading % 360) + 360) % 360,
+        highway: a.highway || '',
+        snapped: Boolean(a.snapped),
+        isFiller: Boolean(a.isFiller),
+        pendingReverse: resetPendingReverse ? false : Boolean(a.pendingReverse)
+      });
+    }
+    return out;
+  }
+
+  function mergeAnchorsForSameMode(prevAnchors, nextAnchors, mode, { resetPendingReverse = false } = {}) {
+    const aList = normalizeSegmentAnchors(prevAnchors, mode, { resetPendingReverse });
+    const bList = normalizeSegmentAnchors(nextAnchors, mode, { resetPendingReverse });
+    if (aList.length === 0) return bList;
+    if (bList.length === 0) return aList;
+    const lastA = aList[aList.length - 1];
+    const firstB = bList[0];
+    if (Routing.haversineMeters(lastA.lat, lastA.lng, firstB.lat, firstB.lng) <= 45) {
+      const mergedBoundary = {
+        ...lastA,
+        pendingReverse: resetPendingReverse ? false : Boolean(lastA.pendingReverse || firstB.pendingReverse)
+      };
+      return [...aList.slice(0, -1), mergedBoundary, ...bList.slice(1)];
+    }
+    return [...aList, ...bList];
+  }
+
+  // 手書きルートオブジェクトの正規化（旧 mode:'major'/'free' 互換 ＆ 区間別 segments・anchors 構造の維持）
+  function rebuildHandRouteFlattened(hr, { resetPendingReverse = false } = {}) {
     if (!hr) return null;
     const rawSegs = Array.isArray(hr.segments) && hr.segments.length > 0
       ? hr.segments
       : (Array.isArray(hr.latlngs) && hr.latlngs.length >= 2
-          ? [{ id: (hr.id || 'hr') + '_s0', mode: hr.mode, latlngs: hr.latlngs }]
+          ? [{ id: (hr.id || 'hr') + '_s0', mode: hr.mode, latlngs: hr.latlngs, anchors: hr.anchors }]
           : []);
 
     const cleanedSegs = [];
@@ -150,6 +207,7 @@ window.App = (() => {
       const mode = normalizeMode(s.mode);
       const pts = cleanPolylineCoords(s.latlngs, 1.5);
       if (pts.length < 2) continue;
+      const segAnchors = normalizeSegmentAnchors(s.anchors, mode, { resetPendingReverse });
 
       // 隣接区間との端点座標を完全一致させて見た目の隙間をゼロにする
       if (cleanedSegs.length > 0) {
@@ -158,17 +216,19 @@ window.App = (() => {
         if (Routing.haversineMeters(prevEnd[0], prevEnd[1], pts[0][0], pts[0][1]) <= 25) {
           pts[0] = [prevEnd[0], prevEnd[1]];
         }
-        // 同一モードが連続する場合は1つのセグメントへ綺麗に統合
+        // 同一モードが連続する場合は1つのセグメントへ綺麗に統合（アンカー配列も連結）
         if (prevSeg.mode === mode && Routing.haversineMeters(prevEnd[0], prevEnd[1], pts[0][0], pts[0][1]) <= 25) {
           prevSeg.latlngs = cleanPolylineCoords([...prevSeg.latlngs, ...pts.slice(1)], 1.5);
+          prevSeg.anchors = mergeAnchorsForSameMode(prevSeg.anchors, segAnchors, mode, { resetPendingReverse });
           continue;
         }
       }
 
       cleanedSegs.push({
-        id: s.id || `seg_${Date.now()}_${i}`,
+        id: s.id || nextUid('seg'),
         mode,
-        latlngs: pts
+        latlngs: pts,
+        anchors: segAnchors
       });
     }
 
@@ -180,20 +240,20 @@ window.App = (() => {
       else flat.push(...seg.latlngs.slice(1));
     });
 
-    hr.id = hr.id || ('hr_' + Date.now());
+    hr.id = hr.id || nextUid('hr');
     hr.segments = cleanedSegs;
     hr.latlngs = flat;
     hr.mode = cleanedSegs[0].mode;
     return hr;
   }
 
-  function normalizeAllHandRoutes() {
+  function normalizeAllHandRoutes(opts = {}) {
     if (!Array.isArray(state.handRoutes)) {
       state.handRoutes = [];
       return;
     }
     state.handRoutes = state.handRoutes
-      .map(hr => rebuildHandRouteFlattened(hr))
+      .map(hr => rebuildHandRouteFlattened(hr, opts))
       .filter(Boolean);
   }
 
@@ -297,10 +357,14 @@ window.App = (() => {
       map.dragging.enable();
     }
 
-    // ナビ画面（③・④）では解禁エリア円とスライダーを確実に非表示にする
+    // ナビ画面（③・④）では解禁エリア円・スライダー・向きマークを確実に非表示にする
     if (num !== 2) {
       circleLayerGroup.clearLayers();
+      anchorMarkerLayerGroup.clearLayers();
       closeRadiusPopup();
+    }
+    if (num === 3 || num === 4) {
+      showAnchorMarkers = false;
     }
 
     if (num === 1) {
@@ -629,10 +693,8 @@ window.App = (() => {
 
     const pt = findPointById(targetId);
     const label = pt && pt.name ? pt.name : (targetId === 'dest' ? '目的地' : (targetId === 'start' ? '出発地' : '経由地'));
-    const rectBtn = document.getElementById('btn-rect-erase');
-    if (rectBtn) rectBtn.style.display = 'none';
-    const cancelBtn = document.getElementById('btn-draw-cancel');
-    if (cancelBtn) cancelBtn.textContent = '中止';
+    drawSubMode = null;
+    updateDrawBannerState();
     document.getElementById('draw-mode-text').textContent = `地図をタップして「${label}」の位置を指定`;
     document.getElementById('draw-banner').style.display = 'flex';
 
@@ -775,8 +837,13 @@ window.App = (() => {
       nearestMajorPoint: null
     };
     isRouteDirty = false;
+    showAnchorMarkers = false;
+    pendingDraftStrokes = [];
+    pendingEraseRects = [];
     closeSearchDropdown();
     handRouteLayerGroup.clearLayers();
+    draftLayerGroup.clearLayers();
+    anchorMarkerLayerGroup.clearLayers();
     renderScreen1Lists();
     setCurrentLocationAsStart(false);
     autoSaveLastRoute();
@@ -784,11 +851,20 @@ window.App = (() => {
 
   // --- メモリ1〜3 & 復元（LocalStorage） ---
   function serializeStateForSave() {
+    const cleanHandRoutes = (state.handRoutes || []).map(hr => ({
+      ...hr,
+      segments: Array.isArray(hr.segments)
+        ? hr.segments.map(seg => ({
+            ...seg,
+            anchors: normalizeSegmentAnchors(seg.anchors, seg.mode, { resetPendingReverse: true })
+          }))
+        : undefined
+    }));
     return JSON.stringify({
       start: state.start,
       waypoints: state.waypoints,
       dest: state.dest,
-      handRoutes: state.handRoutes,
+      handRoutes: cleanHandRoutes,
       options: state.options
     });
   }
@@ -805,7 +881,7 @@ window.App = (() => {
     state.dest = parsed.dest;
     if (!state.dest.resolvedName) state.dest.resolvedName = state.dest.name;
     state.handRoutes = Array.isArray(parsed.handRoutes) ? parsed.handRoutes : [];
-    normalizeAllHandRoutes();
+    normalizeAllHandRoutes({ resetPendingReverse: true });
     state.options = parsed.options || { useHighways: false };
   }
 
@@ -1098,6 +1174,68 @@ window.App = (() => {
     }
   }
 
+  function toggleAnchorReverse(seg, anchor) {
+    if (!anchor) return;
+    anchor.pendingReverse = !anchor.pendingReverse;
+    showAnchorMarkers = true;
+    if (!drawMode) {
+      drawMode = normalizeMode(seg && seg.mode ? seg.mode : 'major_no_hwy');
+      const banner = document.getElementById('draw-banner');
+      if (banner) banner.style.display = 'flex';
+      setDrawSubMode('inspect');
+    } else {
+      updateDrawBannerState();
+    }
+    drawAnchorMarkersOnly();
+  }
+
+  function drawAnchorMarkersOnly() {
+    anchorMarkerLayerGroup.clearLayers();
+    if (currentScreen !== 2 || !showAnchorMarkers) return;
+
+    state.handRoutes.forEach(hr => {
+      (hr.segments || []).forEach(seg => {
+        const mode = normalizeMode(seg.mode);
+        if (mode !== 'major_hwy' && mode !== 'major_no_hwy') return;
+        if (!Array.isArray(seg.anchors) || seg.anchors.length === 0) return;
+
+        seg.anchors.forEach(anchor => {
+          if (!anchor || !Number.isFinite(anchor.lat) || !Number.isFinite(anchor.lng)) return;
+          const isRev = Boolean(anchor.pendingReverse);
+          const baseH = Number.isFinite(anchor.heading) ? anchor.heading : 0;
+          const dispHeading = isRev
+            ? ((baseH + 180) % 360 + 360) % 360
+            : ((baseH % 360) + 360) % 360;
+          const fill = isRev ? '#dc2626' : (mode === 'major_hwy' ? '#06b6d4' : '#f97316');
+          const stroke = isRev ? '#facc15' : '#ffffff';
+          const strokeW = isRev ? 2.8 : 2.4;
+
+          const icon = L.divIcon({
+            className: 'anchor-dir-icon-wrap',
+            html: `<div class="anchor-dir-hit${isRev ? ' is-reversed' : ''}" title="タップで進行方向を180°反転">
+              <svg class="anchor-dir-svg" width="28" height="28" viewBox="0 0 28 28" style="transform:rotate(${dispHeading.toFixed(1)}deg);">
+                <polygon points="14,3 24,23 14,18.5 4,23" fill="${fill}" stroke="${stroke}" stroke-width="${strokeW}" stroke-linejoin="round"/>
+              </svg>
+            </div>`,
+            iconSize: [40, 40],
+            iconAnchor: [20, 20]
+          });
+
+          const marker = L.marker([anchor.lat, anchor.lng], {
+            pane: 'anchorMarkerPane',
+            icon,
+            keyboard: false
+          }).addTo(anchorMarkerLayerGroup);
+
+          marker.on('click', (e) => {
+            if (e && L.DomEvent) L.DomEvent.stopPropagation(e);
+            toggleAnchorReverse(seg, anchor);
+          });
+        });
+      });
+    });
+  }
+
   function drawHandRoutesOnly() {
     handRouteLayerGroup.clearLayers();
     normalizeAllHandRoutes();
@@ -1180,6 +1318,8 @@ window.App = (() => {
         });
       });
     });
+
+    drawAnchorMarkersOnly();
   }
 
   async function renderAllMapElements() {
@@ -1218,6 +1358,11 @@ window.App = (() => {
       state.durationMin = routeRes.durationMin;
       state.engineLabel = routeRes.engineLabel;
       isRouteDirty = false;
+      showAnchorMarkers = false;
+      if (currentScreen === 2 && drawMode && !hasPendingDrawChanges()) {
+        closeDrawEditSession({ discardPending: false });
+      }
+      drawAnchorMarkersOnly();
 
       redrawRoutePolylineOnly();
       Nav.setRouteData(state.autoRouteLatLngs, state.routeMeta, state.routeSteps);
@@ -1345,15 +1490,14 @@ window.App = (() => {
     navAddWpOnMapClick = true;
     pickMapTarget = null;
     addWpOnMapClick = false;
+    drawMode = null;
+    drawSubMode = null;
     isRectEraseMode = false;
     if (window.Nav && window.Nav.setTempNorthUp) {
       window.Nav.setTempNorthUp(true);
     }
 
-    const rectBtn = document.getElementById('btn-rect-erase');
-    if (rectBtn) rectBtn.style.display = 'none';
-    const cancelBtn = document.getElementById('btn-draw-cancel');
-    if (cancelBtn) cancelBtn.textContent = '中止';
+    updateDrawBannerState();
     document.getElementById('draw-mode-text').textContent = '地図をタップして前方の経由地を指定';
     document.getElementById('draw-banner').style.display = 'flex';
   }
@@ -1422,11 +1566,17 @@ window.App = (() => {
 
   function clearAllHandRoutes() {
     const segCount = getTotalHandSegmentCount();
-    if (segCount === 0) return;
+    if (segCount === 0 && pendingDraftStrokes.length === 0) return;
     if (!confirm(`登録済みの手書き経由ルート（${segCount}区間）をすべて削除しますか？`)) return;
     state.handRoutes = [];
+    pendingDraftStrokes = [];
+    pendingEraseRects = [];
+    showAnchorMarkers = false;
     handRouteLayerGroup.clearLayers();
+    draftLayerGroup.clearLayers();
+    anchorMarkerLayerGroup.clearLayers();
     closeDrawModeModal();
+    closeDrawEditSession({ discardPending: true });
     autoSaveLastRoute();
     if (currentScreen === 2) {
       markRouteNeedsRecalc();
@@ -1458,69 +1608,212 @@ window.App = (() => {
     }
   }
 
+  function hasPendingReverseAnchors() {
+    return (state.handRoutes || []).some(hr =>
+      (hr.segments || []).some(seg =>
+        Array.isArray(seg.anchors) && seg.anchors.some(a => a && a.pendingReverse === true)
+      )
+    );
+  }
+
+  function hasPendingDrawChanges() {
+    return pendingDraftStrokes.length > 0 || pendingEraseRects.length > 0 || hasPendingReverseAnchors();
+  }
+
+  function redrawDraftLayer() {
+    draftLayerGroup.clearLayers();
+
+    pendingDraftStrokes.forEach(draft => {
+      if (!draft || !Array.isArray(draft.rawLatLngs) || draft.rawLatLngs.length < 2) return;
+      const mode = normalizeMode(draft.mode);
+      if (mode === 'major_hwy') {
+        L.polyline(draft.rawLatLngs, {
+          pane: 'draftPane',
+          color: '#ffffff',
+          weight: 10,
+          opacity: 0.9,
+          dashArray: '8, 8',
+          lineCap: 'round',
+          lineJoin: 'round',
+          interactive: false
+        }).addTo(draftLayerGroup);
+        L.polyline(draft.rawLatLngs, {
+          pane: 'draftPane',
+          color: '#06b6d4',
+          weight: 6,
+          opacity: 0.96,
+          dashArray: '8, 8',
+          lineCap: 'round',
+          lineJoin: 'round',
+          interactive: false
+        }).addTo(draftLayerGroup);
+      } else {
+        const color = mode === 'major_no_hwy' ? '#f97316' : '#16a34a';
+        L.polyline(draft.rawLatLngs, {
+          pane: 'draftPane',
+          color,
+          weight: 6.5,
+          opacity: 0.94,
+          dashArray: '8, 8',
+          lineCap: 'round',
+          lineJoin: 'round',
+          interactive: false
+        }).addTo(draftLayerGroup);
+      }
+    });
+
+    pendingEraseRects.forEach(er => {
+      if (!er || !er.bbox) return;
+      const bounds = [
+        [er.bbox.minLat, er.bbox.minLng],
+        [er.bbox.maxLat, er.bbox.maxLng]
+      ];
+      L.rectangle(bounds, {
+        pane: 'draftPane',
+        color: '#dc2626',
+        weight: 2.5,
+        dashArray: '6, 5',
+        fillColor: '#dc2626',
+        fillOpacity: 0.16,
+        interactive: false
+      }).addTo(draftLayerGroup);
+    });
+  }
+
   function updateDrawBannerState() {
     const modeTextEl = document.getElementById('draw-mode-text');
+    const actionsEl = document.querySelector('#draw-banner .draw-banner-actions');
+    const penBtn = document.getElementById('btn-draw-pen');
     const rectBtn = document.getElementById('btn-rect-erase');
+    const commitBtn = document.getElementById('btn-draw-commit');
     const cancelBtn = document.getElementById('btn-draw-cancel');
-    if (rectBtn) {
-      rectBtn.style.display = drawMode ? 'inline-block' : 'none';
-      rectBtn.classList.toggle('active', isRectEraseMode);
-    }
-    if (cancelBtn) {
-      cancelBtn.textContent = drawMode ? '完了' : '中止';
-    }
-    if (!modeTextEl) return;
-    if (isRectEraseMode) {
-      modeTextEl.textContent = '【範囲修正】消したい部分を四角で囲む';
-      return;
-    }
+
     if (drawMode) {
-      const mLabel = getHandModeLabel(drawMode);
-      modeTextEl.textContent = `【${mLabel}】指でなぞって離す`;
+      const pending = hasPendingDrawChanges();
+      if (actionsEl) actionsEl.classList.add('draw-edit-grid');
+      if (penBtn) {
+        penBtn.style.display = 'inline-block';
+        penBtn.classList.toggle('active', drawSubMode === 'draw');
+      }
+      if (rectBtn) {
+        rectBtn.style.display = 'inline-block';
+        rectBtn.classList.toggle('active', drawSubMode === 'erase');
+      }
+      if (commitBtn) {
+        commitBtn.style.display = 'inline-block';
+        commitBtn.textContent = pending ? '吸着' : '完了';
+        commitBtn.classList.toggle('has-pending', pending);
+      }
+      if (cancelBtn) {
+        cancelBtn.style.display = 'none';
+      }
+      if (modeTextEl) {
+        if (drawSubMode === 'erase') {
+          modeTextEl.textContent = '【範囲修正】消したい部分を四角で囲む';
+        } else if (drawSubMode === 'draw') {
+          const mLabel = getHandModeLabel(drawMode);
+          modeTextEl.textContent = `【${mLabel}】なぞって仮線を追加（複数可）`;
+        } else {
+          modeTextEl.textContent = pending
+            ? '地図移動・矢印タップ可 →「吸着」で一括計算'
+            : '矢印タップで向き反転／追加編集または「完了」';
+        }
+      }
+    } else {
+      if (actionsEl) actionsEl.classList.remove('draw-edit-grid');
+      if (penBtn) {
+        penBtn.style.display = 'none';
+        penBtn.classList.remove('active');
+      }
+      if (rectBtn) {
+        rectBtn.style.display = 'none';
+        rectBtn.classList.remove('active');
+      }
+      if (commitBtn) {
+        commitBtn.style.display = 'none';
+        commitBtn.classList.remove('has-pending');
+      }
+      if (cancelBtn) {
+        cancelBtn.style.display = 'inline-block';
+        cancelBtn.textContent = '中止';
+      }
     }
+  }
+
+  function setDrawSubMode(nextSubMode) {
+    const validSub = nextSubMode === 'draw' || nextSubMode === 'erase' || nextSubMode === 'inspect'
+      ? nextSubMode
+      : null;
+
+    if (validSub && !drawMode) {
+      const lastHr = state.handRoutes[state.handRoutes.length - 1];
+      const lastSeg = lastHr && Array.isArray(lastHr.segments) ? lastHr.segments[lastHr.segments.length - 1] : null;
+      drawMode = normalizeMode(lastSeg ? lastSeg.mode : 'major_no_hwy');
+    }
+
+    drawSubMode = validSub;
+    isRectEraseMode = validSub === 'erase';
+    isDrawing = false;
+    rawPixelPoints = [];
+    rectStartPx = null;
+    rectEndPx = null;
+
+    const canvas = document.getElementById('draw-canvas');
+    const stage = document.getElementById('map-stage');
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (validSub === 'draw' || validSub === 'erase') {
+        canvas.width = (stage && stage.clientWidth) ? stage.clientWidth : 375;
+        canvas.height = (stage && stage.clientHeight) ? stage.clientHeight : 812;
+        canvas.style.display = 'block';
+        map.dragging.disable();
+        map.touchZoom.disable();
+      } else {
+        canvas.style.display = 'none';
+        map.dragging.enable();
+        map.touchZoom.enable();
+      }
+    }
+
+    updateDrawBannerState();
   }
 
   function startDrawCanvas(mode) {
     drawMode = normalizeMode(mode);
-    isRectEraseMode = false;
-    rectStartPx = null;
-    rectEndPx = null;
-    rawPixelPoints = [];
-    map.dragging.disable();
-    map.touchZoom.disable();
+    showAnchorMarkers = true;
 
     if (currentScreen === 3 && window.Nav && window.Nav.setTempNorthUp) {
       window.Nav.setTempNorthUp(true);
     }
 
-    const canvas = document.getElementById('draw-canvas');
-    const stage = document.getElementById('map-stage');
-    canvas.width = stage.clientWidth;
-    canvas.height = stage.clientHeight;
-    canvas.style.display = 'block';
-
-    updateDrawBannerState();
-    document.getElementById('draw-banner').style.display = 'flex';
+    const banner = document.getElementById('draw-banner');
+    if (banner) banner.style.display = 'flex';
+    setDrawSubMode('draw');
+    redrawDraftLayer();
+    drawAnchorMarkersOnly();
   }
 
   function toggleRectEraseMode() {
     if (!drawMode) return;
-    isRectEraseMode = !isRectEraseMode;
-    isDrawing = false;
-    rawPixelPoints = [];
-    rectStartPx = null;
-    rectEndPx = null;
-    drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
-    updateDrawBannerState();
+    setDrawSubMode(drawSubMode === 'erase' ? 'inspect' : 'erase');
   }
 
-  function cancelInteractiveMode(allowReturnToScreen1 = true) {
-    const wasPickFromScreen1 = allowReturnToScreen1 && Boolean(pickMapTarget && pickOriginScreen === 1);
-    const wasPickOrAdd = Boolean(pickMapTarget || addWpOnMapClick);
-
-    pickMapTarget = null;
-    navAddWpOnMapClick = false;
+  function closeDrawEditSession({ discardPending = false } = {}) {
+    if (discardPending) {
+      pendingDraftStrokes = [];
+      pendingEraseRects = [];
+      draftLayerGroup.clearLayers();
+      (state.handRoutes || []).forEach(hr => {
+        (hr.segments || []).forEach(seg => {
+          if (Array.isArray(seg.anchors)) {
+            seg.anchors.forEach(a => { if (a) a.pendingReverse = false; });
+          }
+        });
+      });
+    }
     drawMode = null;
+    drawSubMode = null;
     isRectEraseMode = false;
     isDrawing = false;
     rawPixelPoints = [];
@@ -1534,16 +1827,22 @@ window.App = (() => {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
       canvas.style.display = 'none';
     }
-    const rectBtn = document.getElementById('btn-rect-erase');
-    if (rectBtn) {
-      rectBtn.style.display = 'none';
-      rectBtn.classList.remove('active');
-    }
+    updateDrawBannerState();
     const banner = document.getElementById('draw-banner');
     if (banner) banner.style.display = 'none';
     if (currentScreen === 3 && window.Nav && window.Nav.setTempNorthUp) {
       window.Nav.setTempNorthUp(false);
     }
+    drawAnchorMarkersOnly();
+  }
+
+  function cancelInteractiveMode(allowReturnToScreen1 = true) {
+    const wasPickFromScreen1 = allowReturnToScreen1 && Boolean(pickMapTarget && pickOriginScreen === 1);
+    const wasPickOrAdd = Boolean(pickMapTarget || addWpOnMapClick);
+
+    pickMapTarget = null;
+    navAddWpOnMapClick = false;
+    closeDrawEditSession({ discardPending: true });
 
     if (wasPickFromScreen1) {
       goToScreen(1);
@@ -1579,7 +1878,7 @@ window.App = (() => {
   }
 
   drawCanvas.addEventListener('touchstart', (e) => {
-    if (!drawMode) return;
+    if (!drawMode || (drawSubMode !== 'draw' && drawSubMode !== 'erase')) return;
     e.preventDefault();
     isDrawing = true;
     const pos = getTouchPos(e);
@@ -1614,7 +1913,7 @@ window.App = (() => {
   });
 
   drawCanvas.addEventListener('mousedown', (e) => {
-    if (!drawMode) return;
+    if (!drawMode || (drawSubMode !== 'draw' && drawSubMode !== 'erase')) return;
     isDrawing = true;
     const pos = getTouchPos(e);
     if (isRectEraseMode) {
@@ -1712,13 +2011,68 @@ window.App = (() => {
     };
   }
 
+  function distancePointToPolylineM(lat, lng, polyPts) {
+    if (!Array.isArray(polyPts) || polyPts.length === 0) return Infinity;
+    if (polyPts.length === 1) return Routing.haversineMeters(lat, lng, polyPts[0][0], polyPts[0][1]);
+    let best = Infinity;
+    for (let i = 0; i < polyPts.length - 1; i++) {
+      const seg = Routing.pointToSegmentMeters(lat, lng, polyPts[i][0], polyPts[i][1], polyPts[i + 1][0], polyPts[i + 1][1]);
+      if (seg.dist < best) best = seg.dist;
+    }
+    return best;
+  }
+
+  function filterAnchorsForPolyline(origAnchors, polyPts, rawMode) {
+    const mode = normalizeMode(rawMode);
+    if (mode !== 'major_hwy' && mode !== 'major_no_hwy') return [];
+    if (!Array.isArray(polyPts) || polyPts.length < 2) return [];
+    const norm = normalizeSegmentAnchors(origAnchors, mode);
+    if (norm.length === 0) return [];
+
+    const kept = norm.filter(a => distancePointToPolylineM(a.lat, a.lng, polyPts) <= 120);
+    const startPt = polyPts[0];
+    const endPt = polyPts[polyPts.length - 1];
+    const hwDefault = mode === 'major_hwy' ? 'motorway' : (norm[0].highway || 'primary');
+
+    if (kept.length === 0 || Routing.haversineMeters(kept[0].lat, kept[0].lng, startPt[0], startPt[1]) > 160) {
+      const hStart = getTangentAtEnd(polyPts, false);
+      kept.unshift({
+        lat: startPt[0],
+        lng: startPt[1],
+        heading: typeof hStart === 'number' ? hStart : 0,
+        highway: hwDefault,
+        snapped: true,
+        isFiller: false,
+        pendingReverse: false
+      });
+    }
+    const lastKept = kept[kept.length - 1];
+    if (!lastKept || Routing.haversineMeters(lastKept.lat, lastKept.lng, endPt[0], endPt[1]) > 160) {
+      const hEnd = getTangentAtEnd(polyPts, true);
+      if (Routing.haversineMeters(kept[0].lat, kept[0].lng, endPt[0], endPt[1]) >= 25 || kept.length === 1) {
+        kept.push({
+          lat: endPt[0],
+          lng: endPt[1],
+          heading: typeof hEnd === 'number' ? hEnd : 0,
+          highway: hwDefault,
+          snapped: true,
+          isFiller: false,
+          pendingReverse: false
+        });
+      }
+    }
+    return kept;
+  }
+
   function sliceSegmentsBefore(segments, hit) {
     const out = [];
     for (let i = 0; i < hit.sIdx; i++) {
+      const mode = normalizeMode(segments[i].mode);
       out.push({
         id: segments[i].id,
-        mode: normalizeMode(segments[i].mode),
-        latlngs: [...segments[i].latlngs]
+        mode,
+        latlngs: [...segments[i].latlngs],
+        anchors: normalizeSegmentAnchors(segments[i].anchors, mode)
       });
     }
     const targetSeg = segments[hit.sIdx];
@@ -1728,10 +2082,12 @@ window.App = (() => {
         1.5
       );
       if (slicedPts.length >= 2) {
+        const mode = normalizeMode(targetSeg.mode);
         out.push({
           id: targetSeg.id + '_head',
-          mode: normalizeMode(targetSeg.mode),
-          latlngs: slicedPts
+          mode,
+          latlngs: slicedPts,
+          anchors: filterAnchorsForPolyline(targetSeg.anchors, slicedPts, mode)
         });
       }
     }
@@ -1747,18 +2103,22 @@ window.App = (() => {
         1.5
       );
       if (slicedPts.length >= 2) {
+        const mode = normalizeMode(targetSeg.mode);
         out.push({
           id: targetSeg.id + '_tail',
-          mode: normalizeMode(targetSeg.mode),
-          latlngs: slicedPts
+          mode,
+          latlngs: slicedPts,
+          anchors: filterAnchorsForPolyline(targetSeg.anchors, slicedPts, mode)
         });
       }
     }
     for (let i = hit.sIdx + 1; i < segments.length; i++) {
+      const mode = normalizeMode(segments[i].mode);
       out.push({
         id: segments[i].id,
-        mode: normalizeMode(segments[i].mode),
-        latlngs: [...segments[i].latlngs]
+        mode,
+        latlngs: [...segments[i].latlngs],
+        anchors: normalizeSegmentAnchors(segments[i].anchors, mode)
       });
     }
     return out;
@@ -1856,20 +2216,21 @@ window.App = (() => {
   }
 
   // --- 異種モード対応：既存手書き線への1本自動結合・投影点分割差し替え・ICランプ橋渡し ---
-  async function mergeOrReplaceHandRoute(rawModeUsed, rawLatLngs, matchedLatLngs, zoom) {
+  async function mergeOrReplaceHandRoute(rawModeUsed, rawLatLngs, matchedLatLngs, zoom, matchedAnchors = []) {
     const modeUsed = normalizeMode(rawModeUsed);
     normalizeAllHandRoutes();
 
     const newSeg = {
-      id: 'seg_' + Date.now(),
+      id: nextUid('seg'),
       mode: modeUsed,
-      latlngs: cleanPolylineCoords(matchedLatLngs, 1.5)
+      latlngs: cleanPolylineCoords(matchedLatLngs, 1.5),
+      anchors: normalizeSegmentAnchors(matchedAnchors, modeUsed)
     };
     if (newSeg.latlngs.length < 2) return;
 
     if (state.handRoutes.length === 0) {
       const created = rebuildHandRouteFlattened({
-        id: 'hr_' + Date.now(),
+        id: nextUid('hr'),
         segments: [newSeg]
       });
       if (created) state.handRoutes.push(created);
@@ -1909,7 +2270,7 @@ window.App = (() => {
 
     if (!bestStartMatch && !bestEndMatch) {
       const created = rebuildHandRouteFlattened({
-        id: 'hr_' + Date.now(),
+        id: nextUid('hr'),
         segments: [newSeg]
       });
       if (created) state.handRoutes.push(created);
@@ -1955,7 +2316,10 @@ window.App = (() => {
       const firstHit = isForward ? hitS : hitE;
       const secondHit = isForward ? hitE : hitS;
       const orderedPts = isForward ? newSeg.latlngs : [...newSeg.latlngs].reverse();
-      const midSeg = { id: newSeg.id, mode: modeUsed, latlngs: orderedPts };
+      const orderedAnchors = isForward
+        ? newSeg.anchors
+        : [...newSeg.anchors].reverse().map(a => ({ ...a, heading: ((a.heading + 180) % 360 + 360) % 360 }));
+      const midSeg = { id: newSeg.id, mode: modeUsed, latlngs: orderedPts, anchors: orderedAnchors };
 
       const headSegs = sliceSegmentsBefore(targetHr.segments, firstHit);
       const tailSegs = sliceSegmentsAfter(targetHr.segments, secondHit);
@@ -2052,6 +2416,17 @@ window.App = (() => {
     return t0 <= t1;
   }
 
+  function polylineTouchesBBox(pts, bbox) {
+    if (!Array.isArray(pts) || pts.length === 0 || !bbox) return false;
+    for (let i = 0; i < pts.length; i++) {
+      if (isPointInBBox(pts[i], bbox)) return true;
+    }
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (segmentIntersectsBBox(pts[i], pts[i + 1], bbox)) return true;
+    }
+    return false;
+  }
+
   function getTangentAtEnd(pts, fromEnd = true) {
     if (!pts || pts.length < 2) return null;
     if (fromEnd) {
@@ -2138,7 +2513,12 @@ window.App = (() => {
               );
               if (bridge) nextSegs.push(bridge);
             }
-            nextSegs.push({ id: seg.id, mode: seg.mode, latlngs: remaining });
+            nextSegs.push({
+              id: seg.id,
+              mode: seg.mode,
+              latlngs: remaining,
+              anchors: filterAnchorsForPolyline(seg.anchors, remaining, seg.mode)
+            });
           }
           prevSegTrimmedEnd = false;
           continue;
@@ -2150,7 +2530,12 @@ window.App = (() => {
           while (lastOutIdx >= 0 && inside[lastOutIdx]) lastOutIdx--;
           const remaining = cleanPolylineCoords(pts.slice(0, lastOutIdx + 1), 1.5);
           if (remaining.length >= 2) {
-            nextSegs.push({ id: seg.id, mode: seg.mode, latlngs: remaining });
+            nextSegs.push({
+              id: seg.id,
+              mode: seg.mode,
+              latlngs: remaining,
+              anchors: filterAnchorsForPolyline(seg.anchors, remaining, seg.mode)
+            });
             prevSegTrimmedEnd = true;
           } else {
             prevSegTrimmedEnd = false;
@@ -2206,7 +2591,12 @@ window.App = (() => {
         ], 1.5);
 
         if (stitched.length >= 2) {
-          nextSegs.push({ id: seg.id, mode: seg.mode, latlngs: stitched });
+          nextSegs.push({
+            id: seg.id,
+            mode: seg.mode,
+            latlngs: stitched,
+            anchors: filterAnchorsForPolyline(seg.anchors, stitched, seg.mode)
+          });
         }
         prevSegTrimmedEnd = false;
       }
@@ -2223,7 +2613,7 @@ window.App = (() => {
     return anyModified;
   }
 
-  async function finishRectErase() {
+  function finishRectErase() {
     if (!isDrawing || !isRectEraseMode) return;
     isDrawing = false;
     const p1 = rectStartPx;
@@ -2244,33 +2634,34 @@ window.App = (() => {
       maxLng: Math.max(ll1.lng, ll2.lng)
     };
 
-    const spinner = document.getElementById('routing-spinner');
-    if (spinner) {
-      spinner.textContent = '⏳ 選択範囲を修正・主要道へ再接続中...';
-      spinner.style.display = 'block';
+    // 1. 未吸着の仮線（pendingDraftStrokes）と交差・包含する場合はその場で即座に削除
+    if (pendingDraftStrokes.length > 0) {
+      pendingDraftStrokes = pendingDraftStrokes.filter(
+        draft => !polylineTouchesBBox(draft.rawLatLngs, bbox)
+      );
     }
 
-    try {
-      const modified = await applyRectEraseToHandRoutes(bbox, currentZoom);
-      if (modified) {
-        drawHandRoutesOnly();
-        autoSaveLastRoute();
-        if (currentScreen === 2) {
-          markRouteNeedsRecalc();
-        } else if (currentScreen === 3) {
-          shouldFitBoundsNextRender = false;
-          await renderAllMapElements();
-        }
-      }
-    } finally {
-      if (spinner) spinner.style.display = 'none';
+    // 2. 確定済みの手書きルート（state.handRoutes）と交差・包含する場合は保留キュー（pendingEraseRects）へ追加
+    normalizeAllHandRoutes();
+    const hitsConfirmedRoute = (state.handRoutes || []).some(hr =>
+      (hr.segments || []).some(seg => polylineTouchesBBox(seg.latlngs, bbox))
+    );
+    if (hitsConfirmedRoute) {
+      pendingEraseRects.push({
+        id: 'erect_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+        bbox,
+        zoom: currentZoom
+      });
     }
+
+    redrawDraftLayer();
+    updateDrawBannerState();
   }
 
-  async function finishStroke() {
+  function finishStroke() {
     if (!isDrawing) return;
     if (isRectEraseMode) {
-      await finishRectErase();
+      finishRectErase();
       return;
     }
     isDrawing = false;
@@ -2280,12 +2671,11 @@ window.App = (() => {
     rawPixelPoints = [];
     drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
 
-    // 画面③（ナビ走行中）では即座に描画モードを終了してリルート、画面②ではバナー維持（続けて描画・範囲修正可）
-    if (currentScreen === 3) {
-      cancelInteractiveMode(false);
+    let rawPxLen = 0;
+    for (let i = 1; i < pointsCopy.length; i++) {
+      rawPxLen += Math.hypot(pointsCopy[i].x - pointsCopy[i - 1].x, pointsCopy[i].y - pointsCopy[i - 1].y);
     }
-
-    if (pointsCopy.length < 4) return;
+    if (pointsCopy.length < 2 || rawPxLen < 10) return;
 
     const sampledRaw = [];
     let lastPx = null;
@@ -2297,15 +2687,32 @@ window.App = (() => {
         lastPx = pt;
       }
     }
+    if (sampledRaw.length < 2) return;
 
+    pendingDraftStrokes.push({
+      id: 'draft_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
+      mode: modeUsed,
+      rawLatLngs: sampledRaw,
+      zoom: currentZoom
+    });
+
+    redrawDraftLayer();
+    updateDrawBannerState();
+  }
+
+  async function handleDrawBannerPrimaryAction() {
+    if (isCommittingDrawChanges) return;
+
+    // 未計算の変更がない状態で「完了」を押した場合：編集バナーとキャンバスを閉じて戻る（画面②の向きマークは維持）
+    if (!hasPendingDrawChanges()) {
+      closeDrawEditSession({ discardPending: false });
+      return;
+    }
+
+    isCommittingDrawChanges = true;
     const spinner = document.getElementById('routing-spinner');
     if (spinner) {
-      spinner.textContent =
-        modeUsed === 'major_hwy'
-          ? '⏳ 高速道路（本線）へ吸着中...'
-          : modeUsed === 'major_no_hwy'
-            ? '⏳ 国道・幹線道路へ吸着中...'
-            : '⏳ 解禁モードで道路へ吸着中...';
+      spinner.textContent = '⏳ 手書きルートを一括吸着中...';
       spinner.style.display = 'block';
     }
 
@@ -2320,27 +2727,114 @@ window.App = (() => {
         }
       }
 
-      const rawLatLngs = orientRawStrokeForward(sampledRaw, currentZoom);
       const useHighways = Boolean(state.options && state.options.useHighways === true);
-      const matchRes = await Routing.matchHandStroke(rawLatLngs, modeUsed, useHighways, currentZoom);
-      if (!matchRes.ok) {
-        alert(matchRes.reason);
-        return;
+
+      // 1. 保留中の範囲修正（pendingEraseRects）を確定済み手書きルートへ順次適用
+      if (pendingEraseRects.length > 0) {
+        const rectsToApply = [...pendingEraseRects];
+        pendingEraseRects = [];
+        for (const er of rectsToApply) {
+          await applyRectEraseToHandRoutes(er.bbox, er.zoom);
+        }
       }
 
-      await mergeOrReplaceHandRoute(modeUsed, rawLatLngs, matchRes.latlngs, currentZoom);
+      // 2. 向き反転予約（pendingReverse === true）がある各セグメントを反対車線へ再スナップ＆再計算（隣接繋ぎ目整合含む）
+      normalizeAllHandRoutes();
+      for (const hr of state.handRoutes) {
+        if (!Array.isArray(hr.segments) || hr.segments.length === 0) continue;
+        const anySegHasRev = hr.segments.some(
+          s => Array.isArray(s.anchors) && s.anchors.some(a => a && a.pendingReverse === true)
+        );
+        if (!anySegHasRev) continue;
+
+        const updatedIndices = new Set();
+        for (let i = 0; i < hr.segments.length; i++) {
+          const seg = hr.segments[i];
+          const hasRev = Array.isArray(seg.anchors) && seg.anchors.some(a => a && a.pendingReverse === true);
+          if (!hasRev) continue;
+
+          const res = await Routing.resnapAndRerouteHandAnchors(seg.anchors, seg.mode, useHighways, map.getZoom());
+          if (res && res.ok && Array.isArray(res.latlngs) && res.latlngs.length >= 2) {
+            seg.latlngs = cleanPolylineCoords(res.latlngs, 1.5);
+            seg.anchors = normalizeSegmentAnchors(res.anchors, seg.mode, { resetPendingReverse: true });
+            updatedIndices.add(i);
+          } else {
+            if (Array.isArray(seg.anchors)) {
+              seg.anchors.forEach(a => { if (a) a.pendingReverse = false; });
+            }
+            alert((res && res.reason) || '向き反転ルートの再計算に失敗しました。');
+          }
+        }
+
+        if (updatedIndices.size > 0 && hr.segments.length > 1) {
+          const coreSegs = hr.segments.filter((s, idx) => {
+            const isBridge = typeof s.id === 'string' && s.id.startsWith('seg_bridge_');
+            if (!isBridge) return true;
+            return !updatedIndices.has(idx - 1) && !updatedIndices.has(idx + 1);
+          });
+          const restitched = [];
+          for (let k = 0; k < coreSegs.length; k++) {
+            const curr = coreSegs[k];
+            if (restitched.length > 0) {
+              const prev = restitched[restitched.length - 1];
+              const prevEnd = prev.latlngs[prev.latlngs.length - 1];
+              const currStart = curr.latlngs[0];
+              const gapM = Routing.haversineMeters(prevEnd[0], prevEnd[1], currStart[0], currStart[1]);
+              if (gapM > 22 && gapM <= 3500) {
+                const bridge = await buildBridgeSegmentIfNeeded(prevEnd, currStart, prev.mode, curr.mode, curr.mode);
+                if (bridge) restitched.push(bridge);
+              }
+            }
+            restitched.push(curr);
+          }
+          hr.segments = restitched;
+        }
+        rebuildHandRouteFlattened(hr);
+      }
+
+      // 3. 仮線（pendingDraftStrokes）を順番に orientRawStrokeForward -> matchHandStroke -> mergeOrReplaceHandRoute で吸着・結合
+      if (pendingDraftStrokes.length > 0) {
+        const draftsToProcess = [...pendingDraftStrokes];
+        pendingDraftStrokes = [];
+        for (const draft of draftsToProcess) {
+          try {
+            const orientedRaw = orientRawStrokeForward(draft.rawLatLngs, draft.zoom);
+            const matchRes = await Routing.matchHandStroke(orientedRaw, draft.mode, useHighways, draft.zoom);
+            if (!matchRes || !matchRes.ok) {
+              alert((matchRes && matchRes.reason) || '道路へのルート吸着に失敗しました。');
+              continue;
+            }
+            await mergeOrReplaceHandRoute(
+              draft.mode,
+              orientedRaw,
+              matchRes.latlngs,
+              draft.zoom,
+              matchRes.anchors || []
+            );
+          } catch (err) {
+            console.warn('[App] Draft stroke snap error:', err);
+            alert('道路へのルート吸着中にエラーが発生しました。');
+          }
+        }
+      }
+
+      draftLayerGroup.clearLayers();
+      showAnchorMarkers = currentScreen === 2;
       drawHandRoutesOnly();
       autoSaveLastRoute();
 
       if (currentScreen === 2) {
-        // 画面②では本計算せず「未計算（ルート計算ボタン）」状態へ切り替え、バナーを維持して続けて範囲修正・追加可能にする
         markRouteNeedsRecalc();
-        updateDrawBannerState();
-      } else {
+        setDrawSubMode('inspect');
+      } else if (currentScreen === 3) {
+        closeDrawEditSession({ discardPending: true });
         shouldFitBoundsNextRender = false;
         await renderAllMapElements();
+      } else {
+        updateDrawBannerState();
       }
     } finally {
+      isCommittingDrawChanges = false;
       if (spinner) spinner.style.display = 'none';
     }
   }
@@ -2704,6 +3198,8 @@ window.App = (() => {
     clearAllHandRoutes,
     closeDrawModeModal,
     confirmStartDraw,
+    setDrawSubMode,
+    handleDrawBannerPrimaryAction,
     toggleRectEraseMode,
     cancelInteractiveMode,
     openGoogleMapsTraffic,
@@ -2720,11 +3216,20 @@ window.App = (() => {
     toggleTestSimBar,
     redrawRoutePolylineOnly,
     getState: () => state,
+    getEditSessionState: () => ({
+      drawMode,
+      drawSubMode,
+      showAnchorMarkers,
+      pendingDraftStrokes,
+      pendingEraseRects,
+      draftLayerGroup,
+      anchorMarkerLayerGroup
+    }),
     getMapContext: () => ({
       map,
       carLayerGroup,
       currentScreen,
-      isDrawingMode: !!drawMode,
+      isDrawingMode: Boolean(drawMode && (drawSubMode === 'draw' || drawSubMode === 'erase')),
       isAddingWaypoint: Boolean(addWpOnMapClick || navAddWpOnMapClick || pickMapTarget)
     })
   };
