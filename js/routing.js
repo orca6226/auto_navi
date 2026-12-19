@@ -1841,6 +1841,244 @@ window.Routing = (() => {
     return steps;
   }
 
+  // --- ルート沿いの踏切ノード（railway=level_crossing）を Overpass から軽量取得 ---
+  async function fetchLevelCrossingsAlongRoute(latlngs) {
+    if (!Array.isArray(latlngs) || latlngs.length < 2) return [];
+
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLng = Infinity;
+    let maxLng = -Infinity;
+    const cumDist = [0];
+
+    for (let i = 0; i < latlngs.length; i++) {
+      const p = latlngs[i];
+      if (!Array.isArray(p) || p.length < 2) continue;
+      if (p[0] < minLat) minLat = p[0];
+      if (p[0] > maxLat) maxLat = p[0];
+      if (p[1] < minLng) minLng = p[1];
+      if (p[1] > maxLng) maxLng = p[1];
+      if (i > 0) {
+        cumDist.push(
+          cumDist[i - 1] + haversineMeters(latlngs[i - 1][0], latlngs[i - 1][1], p[0], p[1])
+        );
+      }
+    }
+    if (!Number.isFinite(minLat) || !Number.isFinite(minLng)) return [];
+
+    const pad = 0.003;
+    const bbox = `${(minLat - pad).toFixed(5)},${(minLng - pad).toFixed(5)},${(maxLat + pad).toFixed(5)},${(maxLng + pad).toFixed(5)}`;
+    const query = `[out:json][timeout:6];node(${bbox})["railway"="level_crossing"];out body;`;
+
+    let elements = [];
+    try {
+      const data = await fetchOverpass(query, 6000, 2);
+      elements = Array.isArray(data && data.elements) ? data.elements : [];
+    } catch (err) {
+      console.warn('[Routing] Level crossing fetch skipped:', err && err.message ? err.message : err);
+      return [];
+    }
+
+    const matched = [];
+    for (const el of elements) {
+      if (!el || el.type !== 'node') continue;
+      const lat = Number(el.lat);
+      const lng = Number(el.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+
+      let bestDist = Infinity;
+      let bestSegIdx = 0;
+      let bestT = 0;
+      for (let i = 0; i < latlngs.length - 1; i++) {
+        const a = latlngs[i];
+        const b = latlngs[i + 1];
+        const seg = pointToSegmentMeters(lat, lng, a[0], a[1], b[0], b[1]);
+        if (seg.dist < bestDist) {
+          bestDist = seg.dist;
+          bestSegIdx = i;
+          bestT = seg.t;
+        }
+      }
+
+      if (bestDist <= 25) {
+        const segLen = (cumDist[bestSegIdx + 1] || 0) - (cumDist[bestSegIdx] || 0);
+        const distFromStartM = (cumDist[bestSegIdx] || 0) + segLen * bestT;
+        matched.push({
+          id: el.id || `${lat.toFixed(6)}_${lng.toFixed(6)}`,
+          lat: Number(lat.toFixed(6)),
+          lng: Number(lng.toFixed(6)),
+          distFromStartM: Number(distFromStartM.toFixed(1)),
+          name: (el.tags && el.tags.name) || ''
+        });
+      }
+    }
+
+    matched.sort((a, b) => a.distFromStartM - b.distFromStartM);
+
+    // 複線などの近接踏切（50m以内）は1件にマージ
+    const merged = [];
+    for (const c of matched) {
+      if (merged.length === 0 || c.distFromStartM - merged[merged.length - 1].distFromStartM > 50) {
+        merged.push(c);
+      }
+    }
+    return merged;
+  }
+
+  // --- GoogleマップURL / 座標テキスト解析（ピン座標優先・短縮URL検知・名称抽出） ---
+  function parseGoogleMapsInput(rawText) {
+    const text = String(rawText || '').trim();
+    if (!text) return { ok: false };
+
+    if (/(?:^|\/\/)(?:maps\.app\.goo\.gl|goo\.gl\/maps)(?:\/|\?|$)/i.test(text)) {
+      return {
+        ok: false,
+        isShortUrl: true,
+        message: '短縮URLはブラウザ単体で展開できません。iPhoneショートカット経由で共有するか、Googleマップ上で座標をコピーして貼り付けてください。'
+      };
+    }
+
+    const isValidCoord = (lat, lng) =>
+      Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+
+    const decodeLabel = (s) => {
+      const plusFixed = String(s || '').replace(/\+/g, ' ');
+      try {
+        return decodeURIComponent(plusFixed).trim();
+      } catch (e) {
+        return plusFixed.trim();
+      }
+    };
+
+    const parseCoordPair = (s) => {
+      const cleaned = String(s || '').trim().replace(/^loc:\s*/i, '');
+      const m = cleaned.match(/^(-?\d+(?:\.\d+)?)\s*[,、]\s*(-?\d+(?:\.\d+)?)$/);
+      if (!m) return null;
+      const lat = parseFloat(m[1]);
+      const lng = parseFloat(m[2]);
+      return isValidCoord(lat, lng) ? { lat, lng } : null;
+    };
+
+    const urlMatch = text.match(/https?:\/\/[^\s"'<>]+/i);
+    const urlStr = urlMatch ? urlMatch[0] : '';
+    const looksLikeGoogleMaps = Boolean(urlStr && /(?:google\.[^/]+\/maps|maps\.google\.|!3d-?\d|\/@-?\d)/i.test(urlStr));
+
+    let lat = null;
+    let lng = null;
+
+    // 1. 最優先：ピン座標 !3d...!4d...（複数ある場合は最後のマッチを採用）
+    const pinRe = /!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/g;
+    let pinMatch;
+    while ((pinMatch = pinRe.exec(text)) !== null) {
+      const candLat = parseFloat(pinMatch[1]);
+      const candLng = parseFloat(pinMatch[2]);
+      if (isValidCoord(candLat, candLng)) {
+        lat = candLat;
+        lng = candLng;
+      }
+    }
+
+    // URLオブジェクト解析（クエリパラメータ・/place/抽出用）
+    let parsedUrl = null;
+    if (urlStr) {
+      try {
+        parsedUrl = new URL(urlStr);
+      } catch (e) {}
+    }
+
+    // 2. 次点：クエリパラメータ q / query / ll / destination / daddr 内の lat,lng
+    const queryKeys = ['q', 'query', 'll', 'destination', 'daddr'];
+    if (lat === null && parsedUrl) {
+      for (const k of queryKeys) {
+        const v = parsedUrl.searchParams.get(k);
+        if (!v) continue;
+        const pair = parseCoordPair(v);
+        if (pair) {
+          lat = pair.lat;
+          lng = pair.lng;
+          break;
+        }
+      }
+    }
+
+    // 3. 次点：地図中心 /@lat,lng
+    if (lat === null) {
+      const atMatch = text.match(/\/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
+      if (atMatch) {
+        const candLat = parseFloat(atMatch[1]);
+        const candLng = parseFloat(atMatch[2]);
+        if (isValidCoord(candLat, candLng)) {
+          lat = candLat;
+          lng = candLng;
+        }
+      }
+    }
+
+    // 4. 次点：素の緯度経度文字列（例：36.695952, 137.213677）
+    if (lat === null && !urlStr) {
+      const plainPair = parseCoordPair(text);
+      if (plainPair) {
+        lat = plainPair.lat;
+        lng = plainPair.lng;
+      } else {
+        const spaceDec = text.match(/^(-?\d+\.\d+)\s+(-?\d+\.\d+)$/);
+        if (spaceDec) {
+          const candLat = parseFloat(spaceDec[1]);
+          const candLng = parseFloat(spaceDec[2]);
+          if (isValidCoord(candLat, candLng)) {
+            lat = candLat;
+            lng = candLng;
+          }
+        }
+      }
+    }
+
+    // 施設名・地名抽出（/place/名称/ または ?q= / ?query= / ?destination= の非座標テキスト）
+    let name = '';
+    const placeMatch = (urlStr || text).match(/\/place\/([^/?#]+)/i);
+    if (placeMatch && placeMatch[1]) {
+      const decoded = decodeLabel(placeMatch[1]);
+      if (decoded && !parseCoordPair(decoded)) {
+        name = decoded;
+      }
+    }
+    if (!name && parsedUrl) {
+      for (const k of ['q', 'query', 'destination', 'daddr']) {
+        const v = parsedUrl.searchParams.get(k);
+        if (!v) continue;
+        const decoded = decodeLabel(v);
+        if (decoded && !parseCoordPair(decoded)) {
+          name = decoded;
+          break;
+        }
+      }
+    }
+
+    if (lat !== null && lng !== null) {
+      const fLat = Number(lat.toFixed(6));
+      const fLng = Number(lng.toFixed(6));
+      return {
+        ok: true,
+        lat: fLat,
+        lng: fLng,
+        name: name || `Googleマップ指定 (${fLat.toFixed(4)}, ${fLng.toFixed(4)})`,
+        needsSearch: false
+      };
+    }
+
+    if (looksLikeGoogleMaps && name) {
+      return {
+        ok: true,
+        lat: null,
+        lng: null,
+        name,
+        needsSearch: true
+      };
+    }
+
+    return { ok: false };
+  }
+
   return {
     normalizeHandMode,
     extractMinimalHandAnchors,
@@ -1856,6 +2094,8 @@ window.Routing = (() => {
     computeTransitionBridge,
     reconnectSplitSegment,
     matchHandStroke,
-    buildTurnSteps
+    buildTurnSteps,
+    fetchLevelCrossingsAlongRoute,
+    parseGoogleMapsInput
   };
 })();

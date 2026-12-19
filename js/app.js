@@ -62,6 +62,7 @@ window.App = (() => {
   let isComputingRoute = false;
   let isResolvingScreen1 = false;
   let isRouteDirty = false;
+  let routeCalcGeneration = 0;
   const lastSearchedQueryByTarget = {};
 
   // --- 手書きモード・範囲修正モード状態 ---
@@ -80,8 +81,9 @@ window.App = (() => {
   map.createPane('handRoutePane');
   map.getPane('handRoutePane').style.zIndex = '430';
 
-  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '&copy; OpenStreetMap contributors',
+  L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png', {
+    attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank" rel="noopener">地理院タイル（淡色地図）</a>',
+    maxNativeZoom: 18,
     maxZoom: 19,
     className: 'monochrome-tiles'
   }).addTo(map);
@@ -277,14 +279,21 @@ window.App = (() => {
       return;
     }
 
-    app.classList.remove('mode-screen-1', 'mode-screen-2', 'mode-screen-3', 'mode-screen-4', 'nav-yellow', 'heading-up');
+    const isNavScreenTransition = (prevScreen === 3 || prevScreen === 4) && (num === 3 || num === 4);
+    app.classList.remove('mode-screen-1', 'mode-screen-2', 'mode-screen-3', 'mode-screen-4', 'nav-yellow');
+    if (num === 4 || !isNavScreenTransition) {
+      app.classList.remove('nav-green', 'nav-crossing-orange');
+    }
+    if (!isNavScreenTransition) {
+      app.classList.remove('heading-up');
+    }
     app.classList.add(`mode-screen-${num}`);
 
     const wrap = document.getElementById('map-rotate-wrap');
-    if (wrap && num !== 3) {
+    if (wrap && num !== 3 && num !== 4) {
       wrap.style.transform = 'rotate(0deg)';
     }
-    if (num !== 3 && !drawMode && map && map.dragging) {
+    if (num !== 3 && num !== 4 && !drawMode && map && map.dragging) {
       map.dragging.enable();
     }
 
@@ -297,7 +306,7 @@ window.App = (() => {
     if (num === 1) {
       cancelInteractiveMode(false);
       renderScreen1Lists();
-    } else {
+    } else if (!isNavScreenTransition) {
       const allPoints = getValidAllPoints();
       drawCirclesAndMarkersOnly(allPoints);
       drawHandRoutesOnly();
@@ -309,7 +318,7 @@ window.App = (() => {
           renderAllMapElements();
         } else if (num === 2) {
           updateScreen2ActionButton();
-        } else if (num === 3 && window.Nav && typeof window.Nav.refreshDisplay === 'function') {
+        } else if ((num === 3 || num === 4) && window.Nav && typeof window.Nav.refreshDisplay === 'function') {
           window.Nav.refreshDisplay();
         }
       }, 60);
@@ -1212,6 +1221,22 @@ window.App = (() => {
 
       redrawRoutePolylineOnly();
       Nav.setRouteData(state.autoRouteLatLngs, state.routeMeta, state.routeSteps);
+
+      // 踏切データをバックグラウンドで非同期取得（画面を待たせず、世代番号で古い結果の上書きを防止）
+      const gen = ++routeCalcGeneration;
+      if (window.Nav && typeof window.Nav.setLevelCrossings === 'function') {
+        window.Nav.setLevelCrossings([]);
+      }
+      if (state.autoRouteLatLngs.length >= 2 && typeof Routing.fetchLevelCrossingsAlongRoute === 'function') {
+        const routeSnapshot = state.autoRouteLatLngs;
+        Routing.fetchLevelCrossingsAlongRoute(routeSnapshot)
+          .then(crossings => {
+            if (gen === routeCalcGeneration && window.Nav && typeof window.Nav.setLevelCrossings === 'function') {
+              window.Nav.setLevelCrossings(crossings);
+            }
+          })
+          .catch(() => {});
+      }
 
       if (shouldFitBoundsNextRender && currentScreen === 2 && state.autoRouteLatLngs.length >= 2) {
         shouldFitBoundsNextRender = false;
@@ -2482,6 +2507,123 @@ window.App = (() => {
     }
   }
 
+  // --- GoogleマップURL / 座標 目的地読込（URLクエリ連携 ＆ 画面①貼付対応） ---
+  function applyGoogleMapsDestText(rawText, { showAlertOnInvalid = false, allowPlainSearch = false } = {}) {
+    const text = String(rawText || '').trim();
+    if (!text) return false;
+    const parsed = Routing.parseGoogleMapsInput ? Routing.parseGoogleMapsInput(text) : { ok: false };
+
+    if (parsed && parsed.isShortUrl) {
+      alert(parsed.message || '短縮URLはブラウザ単体で展開できません。iPhoneショートカット経由で共有するか、Googleマップ上で座標をコピーして貼り付けてください。');
+      return true;
+    }
+
+    if (parsed && parsed.ok) {
+      if (typeof parsed.lat === 'number' && typeof parsed.lng === 'number' && Number.isFinite(parsed.lat) && Number.isFinite(parsed.lng)) {
+        state.dest.lat = parsed.lat;
+        state.dest.lng = parsed.lng;
+        state.dest.name = parsed.name;
+        state.dest.resolvedName = parsed.name;
+        state.dest.connected = true;
+        const destInput = document.getElementById('input-dest-name');
+        if (destInput) destInput.value = parsed.name;
+        lastSearchedQueryByTarget.dest = parsed.name;
+        closeSearchDropdown('dest');
+        autoSaveLastRoute();
+        return true;
+      }
+      if (parsed.needsSearch && parsed.name) {
+        state.dest.name = parsed.name;
+        state.dest.resolvedName = '';
+        state.dest.lat = null;
+        state.dest.lng = null;
+        const destInput = document.getElementById('input-dest-name');
+        if (destInput) destInput.value = parsed.name;
+        lastSearchedQueryByTarget.dest = '';
+        autoSaveLastRoute();
+        triggerInlinePlaceSearch('dest', parsed.name);
+        return true;
+      }
+    }
+
+    if (allowPlainSearch) {
+      state.dest.name = text;
+      const destInput = document.getElementById('input-dest-name');
+      if (destInput) destInput.value = text;
+      lastSearchedQueryByTarget.dest = '';
+      autoSaveLastRoute();
+      triggerInlinePlaceSearch('dest', text);
+      return true;
+    }
+
+    if (showAlertOnInvalid) {
+      alert('GoogleマップのURLまたは緯度経度を読み取れませんでした。座標または完全なGoogleマップURLを貼り付けてください。');
+    }
+    return false;
+  }
+
+  async function pasteGoogleMapsDest() {
+    let text = '';
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        text = (await navigator.clipboard.readText()) || '';
+      }
+    } catch (e) {
+      text = '';
+    }
+    if (!text.trim()) {
+      const prompted = window.prompt('GoogleマップのURLまたは座標を貼り付けてください');
+      if (prompted === null) return;
+      text = prompted;
+    }
+    if (!text.trim()) return;
+    applyGoogleMapsDestText(text, { showAlertOnInvalid: true, allowPlainSearch: true });
+  }
+
+  function applyDestinationFromUrlQuery() {
+    if (!window.location || !window.location.search) return;
+    let params;
+    try {
+      params = new URLSearchParams(window.location.search);
+    } catch (e) {
+      return;
+    }
+
+    const gmapParam = params.get('gmap') || params.get('dest');
+    const latParam = params.get('lat');
+    const lngParam = params.get('lng');
+    const nameParam = params.get('name');
+
+    let handled = false;
+    if (gmapParam && gmapParam.trim()) {
+      handled = applyGoogleMapsDestText(gmapParam, { showAlertOnInvalid: false, allowPlainSearch: true });
+    } else if (latParam !== null && lngParam !== null) {
+      const lat = parseFloat(latParam);
+      const lng = parseFloat(lngParam);
+      if (Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
+        const fLat = Number(lat.toFixed(6));
+        const fLng = Number(lng.toFixed(6));
+        const label = (nameParam && nameParam.trim()) || `Googleマップ指定 (${fLat.toFixed(4)}, ${fLng.toFixed(4)})`;
+        state.dest.lat = fLat;
+        state.dest.lng = fLng;
+        state.dest.name = label;
+        state.dest.resolvedName = label;
+        state.dest.connected = true;
+        const destInput = document.getElementById('input-dest-name');
+        if (destInput) destInput.value = label;
+        lastSearchedQueryByTarget.dest = label;
+        autoSaveLastRoute();
+        handled = true;
+      }
+    }
+
+    if (handled && window.history && typeof window.history.replaceState === 'function') {
+      try {
+        window.history.replaceState(null, '', window.location.pathname + (window.location.hash || ''));
+      } catch (e) {}
+    }
+  }
+
   // --- 初期化 ---
   document.getElementById('input-start-name').addEventListener('change', (e) => {
     state.start.name = e.target.value;
@@ -2495,7 +2637,21 @@ window.App = (() => {
       triggerInlinePlaceSearch('start', e.target.value);
     }
   });
+  document.getElementById('input-dest-name').addEventListener('paste', (e) => {
+    const pasted = (e.clipboardData || window.clipboardData)
+      ? (e.clipboardData || window.clipboardData).getData('text')
+      : '';
+    if (!pasted) return;
+    const parsed = Routing.parseGoogleMapsInput ? Routing.parseGoogleMapsInput(pasted) : { ok: false };
+    if (parsed && (parsed.ok || parsed.isShortUrl)) {
+      e.preventDefault();
+      applyGoogleMapsDestText(pasted, { showAlertOnInvalid: false, allowPlainSearch: false });
+    }
+  });
   document.getElementById('input-dest-name').addEventListener('change', (e) => {
+    if (applyGoogleMapsDestText(e.target.value, { showAlertOnInvalid: false, allowPlainSearch: false })) {
+      return;
+    }
     state.dest.name = e.target.value;
     autoSaveLastRoute();
     triggerInlinePlaceSearch('dest', e.target.value);
@@ -2503,6 +2659,9 @@ window.App = (() => {
   document.getElementById('input-dest-name').addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
+      if (applyGoogleMapsDestText(e.target.value, { showAlertOnInvalid: false, allowPlainSearch: false })) {
+        return;
+      }
       state.dest.name = e.target.value;
       triggerInlinePlaceSearch('dest', e.target.value);
     }
@@ -2514,6 +2673,7 @@ window.App = (() => {
 
   syncUnlockCircleFeatureUI();
   renderScreen1Lists();
+  applyDestinationFromUrlQuery();
   setCurrentLocationAsStart(true);
 
   return {
@@ -2528,6 +2688,7 @@ window.App = (() => {
     saveMemoryFromModal,
     loadMemoryFromModal,
     setCurrentLocationAsStart,
+    pasteGoogleMapsDest,
     resetAllInputs,
     pickPointOnMap,
     addWaypointFromScreen1,

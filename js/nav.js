@@ -45,6 +45,13 @@ window.Nav = (() => {
   let alerted30StepIdx = -1;
   let offRouteStreak = 0;
   let hasPlayedRedAlert = false;
+  let hasEnteredRoute = false;
+  let hasArrived = false;
+  let isInitialProgressEval = false;
+  let suppressInitialChimeUntil = 0;
+  let activeCrossings = [];
+  let alertedCrossingKeys = new Set();
+  let crossingTimers = [];
   let isAutoTurnZoomed = false;
   let activeZoomStepIdx = -1;
   let turnZoomHoldUntilTime = 0;
@@ -86,9 +93,10 @@ window.Nav = (() => {
 
     const now = audioCtx.currentTime;
     const isYellow = type === 'yellow';
+    const isCrossing = type === 'crossing';
     const notes = isYellow ? [392.00, 293.66] : [587.33, 880.00];
     const peakGain = isYellow ? 0.65 : 0.85;
-    const repeatCount = isYellow ? 2 : 3;
+    const repeatCount = isYellow ? 2 : (isCrossing ? 1 : 3);
     const repeatIntervalSec = isYellow ? 0.55 : 0.72;
 
     for (let r = 0; r < repeatCount; r++) {
@@ -172,9 +180,64 @@ window.Nav = (() => {
     alerted30StepIdx = -1;
     offRouteStreak = 0;
     hasPlayedRedAlert = false;
+    hasEnteredRoute = false;
+    hasArrived = false;
+    isInitialProgressEval = false;
+    suppressInitialChimeUntil = 0;
+    alertedCrossingKeys = new Set();
+    clearCrossingAlert();
     isAutoTurnZoomed = false;
     activeZoomStepIdx = -1;
     turnZoomHoldUntilTime = 0;
+  }
+
+  function setLevelCrossings(crossings) {
+    activeCrossings = Array.isArray(crossings) ? crossings : [];
+    alertedCrossingKeys = new Set();
+  }
+
+  function clearCrossingAlert() {
+    if (crossingTimers.length > 0) {
+      crossingTimers.forEach(t => clearTimeout(t));
+      crossingTimers = [];
+    }
+    const app = document.getElementById('app');
+    if (app) app.classList.remove('nav-crossing-orange');
+  }
+
+  function triggerCrossingAlert() {
+    clearCrossingAlert();
+    const app = document.getElementById('app');
+    if (!app) return;
+
+    // 0.0秒：オレンジ枠 ON ＋ 三角波1回目
+    app.classList.add('nav-crossing-orange');
+    playChime('crossing');
+
+    // 1.0秒：オレンジ枠 OFF
+    crossingTimers.push(setTimeout(() => {
+      app.classList.remove('nav-crossing-orange');
+    }, 1000));
+
+    // 2.0秒：オレンジ枠 ON ＋ 三角波2回目
+    crossingTimers.push(setTimeout(() => {
+      if (app.classList.contains('mode-screen-4')) return;
+      app.classList.add('nav-crossing-orange');
+      playChime('crossing');
+    }, 2000));
+
+    // 3.0秒：オレンジ枠 OFF（演出完了）
+    crossingTimers.push(setTimeout(() => {
+      app.classList.remove('nav-crossing-orange');
+      crossingTimers = [];
+    }, 3000));
+  }
+
+  function updateGmapRecoveryLabel(isDirectDest) {
+    const span = document.querySelector('#s4-recover-box .btn-gmap-huge span');
+    if (span) {
+      span.textContent = isDirectDest ? '目的地へ直接ルート案内' : '元のルート上の主要道へ復帰';
+    }
   }
 
   function getPointAtRouteDistance(distM) {
@@ -275,7 +338,7 @@ window.Nav = (() => {
   function canStartCustomPan(target) {
     if (!isNavigating) return false;
     const ctx = window.App ? window.App.getMapContext() : null;
-    if (!ctx || ctx.currentScreen !== 3) return false;
+    if (!ctx || (ctx.currentScreen !== 3 && ctx.currentScreen !== 4)) return false;
     if (!headingUp || tempNorthUp || ctx.isDrawingMode || ctx.isAddingWaypoint) return false;
     const menuDd = document.getElementById('nav-menu-dropdown');
     if (menuDd && menuDd.style.display !== 'none') return false;
@@ -301,7 +364,7 @@ window.Nav = (() => {
     const moveDrag = (clientX, clientY) => {
       if (!isCustomPanning) return false;
       const ctx = window.App ? window.App.getMapContext() : null;
-      if (!ctx || !ctx.map || ctx.currentScreen !== 3 || !headingUp || tempNorthUp || ctx.isDrawingMode || ctx.isAddingWaypoint) {
+      if (!ctx || !ctx.map || (ctx.currentScreen !== 3 && ctx.currentScreen !== 4) || !headingUp || tempNorthUp || ctx.isDrawingMode || ctx.isAddingWaypoint) {
         isCustomPanning = false;
         return false;
       }
@@ -387,7 +450,7 @@ window.Nav = (() => {
     map.on('dragstart', () => {
       if (!isNavigating) return;
       const ctx = window.App ? window.App.getMapContext() : null;
-      if (!ctx || ctx.currentScreen !== 3 || ctx.isDrawingMode) return;
+      if (!ctx || (ctx.currentScreen !== 3 && ctx.currentScreen !== 4) || ctx.isDrawingMode) return;
       pauseAutoFollow();
     });
     map.on('dragend', () => {
@@ -428,7 +491,7 @@ window.Nav = (() => {
 
     const app = document.getElementById('app');
     const wrap = document.getElementById('map-rotate-wrap');
-    const shouldRotate = screenNum === 3 && headingUp && !tempNorthUp && !isDrawingMode;
+    const shouldRotate = (screenNum === 3 || screenNum === 4) && headingUp && !tempNorthUp && !isDrawingMode;
 
     syncMapDragging(map, shouldRotate, isDrawingMode);
 
@@ -441,7 +504,7 @@ window.Nav = (() => {
     }
 
     // ユーザーの手動スワイプ・追従一時停止中は地図移動・自動ズーム・回転を保留
-    if (isUserPanning && screenNum === 3 && !isDrawingMode && !forceInvalidate) {
+    if (isUserPanning && (screenNum === 3 || screenNum === 4) && !isDrawingMode && !forceInvalidate) {
       if (targetZoom !== null) {
         pendingTargetZoom = targetZoom;
       }
@@ -520,8 +583,15 @@ window.Nav = (() => {
     turnZoomHoldUntilTime = 0;
     offRouteStreak = 0;
     hasPlayedRedAlert = false;
+    hasEnteredRoute = false;
+    hasArrived = false;
+    isInitialProgressEval = true;
+    suppressInitialChimeUntil = Date.now() + 3000;
     alerted150StepIdx = -1;
     alerted30StepIdx = -1;
+    alertedCrossingKeys = new Set();
+    clearCrossingAlert();
+    updateGmapRecoveryLabel(false);
     lastHeadingUpApplied = null;
     pendingTargetZoom = null;
     isUserPanning = false;
@@ -563,6 +633,13 @@ window.Nav = (() => {
     pendingTargetZoom = null;
     isUserPanning = false;
     isCustomPanning = false;
+    hasEnteredRoute = false;
+    hasArrived = false;
+    isInitialProgressEval = false;
+    suppressInitialChimeUntil = 0;
+    alertedCrossingKeys = new Set();
+    clearCrossingAlert();
+    updateGmapRecoveryLabel(false);
     clearFollowResumeTimer();
     stopGpsWatch();
     stopSimDrive();
@@ -574,7 +651,7 @@ window.Nav = (() => {
     }
 
     const app = document.getElementById('app');
-    app.classList.remove('heading-up', 'nav-yellow');
+    app.classList.remove('heading-up', 'nav-yellow', 'nav-green', 'nav-crossing-orange');
     const wrap = document.getElementById('map-rotate-wrap');
     if (wrap) wrap.style.transform = 'rotate(0deg)';
     if (carMarker) {
@@ -711,11 +788,75 @@ window.Nav = (() => {
 
     const ctx = window.App.getMapContext();
     const app = document.getElementById('app');
+    const nowMs = Date.now();
+    const suppressChimeNow = isInitialProgressEval || nowMs < suppressInitialChimeUntil;
+    isInitialProgressEval = false;
 
-    // 1. 逸脱（コースアウト）判定
-    if (accuracy <= 75 && bestDist > 50) {
+    const mainEl = document.getElementById('s3-turn-main');
+    const subEl = document.getElementById('s3-turn-sub');
+    const remainEl = document.getElementById('s3-remain');
+
+    // 0. 目的地到着（緑枠）＆ 到着後の離脱（赤枠）判定（通常の逸脱判定より先に評価）
+    const appState = window.App && window.App.getState ? window.App.getState() : null;
+    const stateDestPt = appState && appState.dest &&
+      typeof appState.dest.lat === 'number' && typeof appState.dest.lng === 'number' &&
+      Number.isFinite(appState.dest.lat) && Number.isFinite(appState.dest.lng)
+      ? [appState.dest.lat, appState.dest.lng]
+      : null;
+    const routeEndPt = activeLatLngs[activeLatLngs.length - 1];
+    const distToStateDestM = stateDestPt ? Routing.haversineMeters(lat, lng, stateDestPt[0], stateDestPt[1]) : Infinity;
+    const distToRouteEndM = routeEndPt ? Routing.haversineMeters(lat, lng, routeEndPt[0], routeEndPt[1]) : Infinity;
+    const distToDestM = Math.min(distToStateDestM, distToRouteEndM);
+
+    if (distToDestM <= 30) {
+      hasArrived = true;
+      hasEnteredRoute = true;
+      offRouteStreak = 0;
+      hasPlayedRedAlert = false;
+      if (ctx.currentScreen === 4) {
+        window.App.goToScreen(3);
+      }
+      app.classList.remove('nav-yellow');
+      app.classList.add('nav-green');
+      if (mainEl) mainEl.textContent = '目的地に到着';
+      if (subEl) subEl.textContent = '終了ボタンでナビを終了';
+      if (remainEl) remainEl.textContent = '0.0km';
+      return { heading: null, targetZoom: null };
+    }
+
+    if (hasArrived) {
+      const departDistM = Number.isFinite(distToStateDestM) ? distToStateDestM : distToRouteEndM;
+      if (departDistM >= 65) {
+        app.classList.remove('nav-green', 'nav-yellow');
+        clearCrossingAlert();
+        updateGmapRecoveryLabel(true);
+        if (ctx.currentScreen !== 4) {
+          window.App.goToScreen(4);
+        }
+        if (!hasPlayedRedAlert) {
+          playChime('red');
+          hasPlayedRedAlert = true;
+        }
+      }
+      return { heading: null, targetZoom: null };
+    }
+
+    app.classList.remove('nav-green');
+    updateGmapRecoveryLabel(false);
+
+    // 1. 逸脱（コースアウト）判定（一度でも正規ルート35m以内に入った後のみ発動）
+    if (bestDist <= 35) {
+      hasEnteredRoute = true;
+      offRouteStreak = 0;
+      hasPlayedRedAlert = false;
+      if (ctx.currentScreen === 4) {
+        window.App.goToScreen(3);
+      }
+    } else if (hasEnteredRoute && accuracy <= 75 && bestDist > 50) {
       offRouteStreak++;
       if (offRouteStreak >= 2 || bestDist > 75) {
+        clearCrossingAlert();
+        updateGmapRecoveryLabel(false);
         if (ctx.currentScreen !== 4) {
           window.App.goToScreen(4);
         }
@@ -725,11 +866,20 @@ window.Nav = (() => {
         }
         return { heading: null, targetZoom: null };
       }
-    } else if (bestDist <= 35) {
-      offRouteStreak = 0;
-      hasPlayedRedAlert = false;
-      if (ctx.currentScreen === 4) {
-        window.App.goToScreen(3);
+    }
+
+    // 1.5. 踏切100m手前通知（未通知の踏切に入ったらオレンジ点滅＋三角波2回）
+    for (let i = 0; i < activeCrossings.length; i++) {
+      const c = activeCrossings[i];
+      const remToCrossM = c.distFromStartM - progressM;
+      if (remToCrossM > 0 && remToCrossM <= 100) {
+        const cKey = `${c.id || i}_${Math.round(c.distFromStartM)}`;
+        if (!alertedCrossingKeys.has(cKey)) {
+          alertedCrossingKeys.add(cKey);
+          if (!suppressChimeNow) {
+            triggerCrossingAlert();
+          }
+        }
       }
     }
 
@@ -748,10 +898,6 @@ window.Nav = (() => {
         ? `${(distToTurnM / 1000).toFixed(1)}km先`
         : `${Math.max(10, Math.round(distToTurnM / 10) * 10)}m先`;
 
-    const mainEl = document.getElementById('s3-turn-main');
-    const subEl = document.getElementById('s3-turn-sub');
-    const remainEl = document.getElementById('s3-remain');
-
     if (mainEl) {
       mainEl.textContent =
         distToTurnM <= 25 && nextStep.action === '目的地に到着'
@@ -766,7 +912,6 @@ window.Nav = (() => {
     }
 
     // 3. 黄色枠（300m手前開始／通過直後解除）・自動ズーム（150m手前開始／通過後3秒解除）・チャイム（150m＆30m）
-    const nowMs = Date.now();
     const isFinalArrival = nextStep.action === '目的地に到着' && distToTurnM <= 150;
     const isApproachingYellow = (distToTurnM <= 300 && distToTurnM > 0) || isFinalArrival;
     const isApproachingZoom = (distToTurnM <= 150 && distToTurnM > 0) || isFinalArrival;
@@ -778,13 +923,17 @@ window.Nav = (() => {
     }
 
     if (isApproachingZoom && alerted150StepIdx !== nextStepIdx) {
-      playChime('yellow');
+      if (!suppressChimeNow) {
+        playChime('yellow');
+      }
       alerted150StepIdx = nextStepIdx;
       if (distToTurnM <= 30) {
         alerted30StepIdx = nextStepIdx;
       }
     } else if (isApproachingZoom && distToTurnM <= 30 && alerted30StepIdx !== nextStepIdx) {
-      playChime('yellow');
+      if (!suppressChimeNow) {
+        playChime('yellow');
+      }
       alerted30StepIdx = nextStepIdx;
     }
 
@@ -841,8 +990,10 @@ window.Nav = (() => {
     const ctx = window.App.getMapContext();
 
     if (phase === 'normal') {
+      hasArrived = false;
+      clearCrossingAlert();
       window.App.goToScreen(3);
-      app.classList.remove('nav-yellow');
+      app.classList.remove('nav-yellow', 'nav-green');
       document.getElementById('s3-turn-main').textContent = '1.2km先 直進維持';
       document.getElementById('s3-turn-sub').textContent = '通常走行中（白黒シンプル表示）';
       isAutoTurnZoomed = false;
@@ -854,7 +1005,10 @@ window.Nav = (() => {
         ctx.map.setView(ctx.map.getCenter(), BASE_ZOOM, { animate: false });
       }
     } else if (phase === 'yellow') {
+      hasArrived = false;
+      clearCrossingAlert();
       window.App.goToScreen(3);
+      app.classList.remove('nav-green');
       app.classList.add('nav-yellow');
       document.getElementById('s3-turn-main').textContent = '100m先 右折';
       document.getElementById('s3-turn-sub').textContent = '交差点一時拡大中（黄色＋2音チャイム）';
@@ -866,8 +1020,13 @@ window.Nav = (() => {
       }
       playChime('yellow');
     } else if (phase === 'red') {
+      clearCrossingAlert();
       window.App.goToScreen(4);
-      syncMapDragging(ctx.map, false, false);
+      if (currentPos) {
+        updateCarAndRotation(ctx.map, ctx.carLayerGroup, 4, false, true);
+      } else {
+        syncMapDragging(ctx.map, headingUp && !tempNorthUp, false);
+      }
       playChime('red');
     }
   }
@@ -926,6 +1085,13 @@ window.Nav = (() => {
     manualOverridePhase = null;
     isUserPanning = false;
     isCustomPanning = false;
+    hasEnteredRoute = true; // 走行デモはルート上スタートのため即座に逸脱判定可能
+    hasArrived = false;
+    isInitialProgressEval = false;
+    suppressInitialChimeUntil = 0;
+    alertedCrossingKeys = new Set();
+    clearCrossingAlert();
+    updateGmapRecoveryLabel(false);
     clearFollowResumeTimer();
     pendingTargetZoom = null;
     if (!isNavigating) isNavigating = true;
@@ -999,10 +1165,26 @@ window.Nav = (() => {
   }
 
   function launchGoogleMapsRecovery() {
-    const target = findRecoveryTargetOnRoute(700);
     const state = window.App.getState();
-    const destLat = target ? target.latlng[0] : state.dest.lat;
-    const destLng = target ? target.latlng[1] : state.dest.lng;
+    const hasStateDest =
+      state &&
+      state.dest &&
+      typeof state.dest.lat === 'number' &&
+      typeof state.dest.lng === 'number' &&
+      Number.isFinite(state.dest.lat) &&
+      Number.isFinite(state.dest.lng);
+
+    let destLat;
+    let destLng;
+    if (hasArrived && hasStateDest) {
+      // 到着後の離脱による赤枠時は、ルート上の手前点ではなく目的地座標を直接指定
+      destLat = state.dest.lat;
+      destLng = state.dest.lng;
+    } else {
+      const target = findRecoveryTargetOnRoute(700);
+      destLat = target ? target.latlng[0] : (hasStateDest ? state.dest.lat : '');
+      destLng = target ? target.latlng[1] : (hasStateDest ? state.dest.lng : '');
+    }
 
     let url = `https://www.google.com/maps/dir/?api=1&destination=${destLat},${destLng}&travelmode=driving`;
     if (currentPos) {
@@ -1051,6 +1233,11 @@ window.Nav = (() => {
       manualOverridePhase = null;
       offRouteStreak = 0;
       hasPlayedRedAlert = false;
+      hasEnteredRoute = true;
+      hasArrived = false;
+      isInitialProgressEval = false;
+      suppressInitialChimeUntil = 0;
+      updateGmapRecoveryLabel(false);
       isUserPanning = false;
       isCustomPanning = false;
       clearFollowResumeTimer();
@@ -1085,6 +1272,8 @@ window.Nav = (() => {
     setTempNorthUp,
     refreshDisplay,
     setRouteData,
+    setLevelCrossings,
+    triggerCrossingAlert,
     start,
     stop,
     setManualPhase,
