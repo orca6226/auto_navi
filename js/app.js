@@ -77,6 +77,7 @@ window.App = (() => {
   let pendingDraftStrokes = []; // { id, mode, rawLatLngs, zoom }
   let showAnchorMarkers = false;
   let isCommittingDrawChanges = false;
+  let isReversingMemory = false;
   let isDrawing = false;
   let rawPixelPoints = [];
   let isRectEraseMode = false;
@@ -149,10 +150,11 @@ window.App = (() => {
     return out;
   }
 
-  function normalizeSegmentAnchors(anchors, rawMode, { resetPendingReverse = false } = {}) {
+  function normalizeSegmentAnchors(anchors, rawMode, { resetPending = false, resetPendingReverse = false } = {}) {
     const mode = normalizeMode(rawMode);
     if (mode !== 'major_hwy' && mode !== 'major_no_hwy') return [];
     if (!Array.isArray(anchors)) return [];
+    const shouldReset = Boolean(resetPending || resetPendingReverse);
     const out = [];
     for (const a of anchors) {
       if (!a) continue;
@@ -160,6 +162,8 @@ window.App = (() => {
       const lng = Number(a.lng);
       const heading = Number.isFinite(Number(a.heading)) ? Number(a.heading) : 0;
       if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      const pRev = shouldReset ? false : Boolean(a.pendingReverse);
+      const pResnap = shouldReset ? false : Boolean(pRev || a.pendingResnap);
       out.push({
         lat: Number(lat.toFixed(6)),
         lng: Number(lng.toFixed(6)),
@@ -167,36 +171,49 @@ window.App = (() => {
         highway: a.highway || '',
         snapped: Boolean(a.snapped),
         isFiller: Boolean(a.isFiller),
-        pendingReverse: resetPendingReverse ? false : Boolean(a.pendingReverse)
+        pendingReverse: pRev,
+        pendingResnap: pResnap
       });
     }
     return out;
   }
 
-  function mergeAnchorsForSameMode(prevAnchors, nextAnchors, mode, { resetPendingReverse = false } = {}) {
-    const aList = normalizeSegmentAnchors(prevAnchors, mode, { resetPendingReverse });
-    const bList = normalizeSegmentAnchors(nextAnchors, mode, { resetPendingReverse });
+  function mergeAnchorsForSameMode(prevAnchors, nextAnchors, mode, { resetPending = false, resetPendingReverse = false } = {}) {
+    const shouldReset = Boolean(resetPending || resetPendingReverse);
+    const aList = normalizeSegmentAnchors(prevAnchors, mode, { resetPending: shouldReset });
+    const bList = normalizeSegmentAnchors(nextAnchors, mode, { resetPending: shouldReset });
     if (aList.length === 0) return bList;
     if (bList.length === 0) return aList;
     const lastA = aList[aList.length - 1];
     const firstB = bList[0];
     if (Routing.haversineMeters(lastA.lat, lastA.lng, firstB.lat, firstB.lng) <= 45) {
+      const mergedRev = shouldReset ? false : Boolean(lastA.pendingReverse || firstB.pendingReverse);
+      const mergedResnap = shouldReset ? false : Boolean(mergedRev || lastA.pendingResnap || firstB.pendingResnap);
       const mergedBoundary = {
         ...lastA,
-        pendingReverse: resetPendingReverse ? false : Boolean(lastA.pendingReverse || firstB.pendingReverse)
+        pendingReverse: mergedRev,
+        pendingResnap: mergedResnap
       };
       return [...aList.slice(0, -1), mergedBoundary, ...bList.slice(1)];
     }
     return [...aList, ...bList];
   }
 
-  // 手書きルートオブジェクトの正規化（旧 mode:'major'/'free' 互換 ＆ 区間別 segments・anchors 構造の維持）
-  function rebuildHandRouteFlattened(hr, { resetPendingReverse = false } = {}) {
+  // 手書きルートオブジェクトの正規化（旧 mode:'major'/'free' 互換 ＆ 区間別 segments・anchors・pending状態 構造の維持）
+  function rebuildHandRouteFlattened(hr, { resetPending = false, resetPendingReverse = false } = {}) {
     if (!hr) return null;
+    const shouldReset = Boolean(resetPending || resetPendingReverse);
     const rawSegs = Array.isArray(hr.segments) && hr.segments.length > 0
       ? hr.segments
       : (Array.isArray(hr.latlngs) && hr.latlngs.length >= 2
-          ? [{ id: (hr.id || 'hr') + '_s0', mode: hr.mode, latlngs: hr.latlngs, anchors: hr.anchors }]
+          ? [{
+              id: (hr.id || 'hr') + '_s0',
+              mode: hr.mode,
+              latlngs: hr.latlngs,
+              anchors: hr.anchors,
+              pendingReverse: hr.pendingReverse,
+              pendingResnap: hr.pendingResnap
+            }]
           : []);
 
     const cleanedSegs = [];
@@ -206,7 +223,19 @@ window.App = (() => {
       const mode = normalizeMode(s.mode);
       const pts = cleanPolylineCoords(s.latlngs, 1.5);
       if (pts.length < 2) continue;
-      const segAnchors = normalizeSegmentAnchors(s.anchors, mode, { resetPendingReverse });
+
+      const rawAnchors = normalizeSegmentAnchors(s.anchors, mode, { resetPending: shouldReset });
+      const segRev = shouldReset
+        ? false
+        : Boolean(s.pendingReverse || rawAnchors.some(a => a.pendingReverse));
+      const segResnap = shouldReset
+        ? false
+        : Boolean(segRev || s.pendingResnap || rawAnchors.some(a => a.pendingResnap));
+      const segAnchors = rawAnchors.map(a => ({
+        ...a,
+        pendingReverse: segRev,
+        pendingResnap: segResnap
+      }));
 
       // 隣接区間との端点座標を完全一致させて見た目の隙間をゼロにする
       if (cleanedSegs.length > 0) {
@@ -215,10 +244,20 @@ window.App = (() => {
         if (Routing.haversineMeters(prevEnd[0], prevEnd[1], pts[0][0], pts[0][1]) <= 25) {
           pts[0] = [prevEnd[0], prevEnd[1]];
         }
-        // 同一モードが連続する場合は1つのセグメントへ綺麗に統合（アンカー配列も連結）
+        // 同一モードが連続する場合は1つのセグメントへ綺麗に統合（アンカー配列・予約状態もセグメント単位で統一）
         if (prevSeg.mode === mode && Routing.haversineMeters(prevEnd[0], prevEnd[1], pts[0][0], pts[0][1]) <= 25) {
+          const prevIsBridge = typeof prevSeg.id === 'string' && prevSeg.id.startsWith('seg_bridge_');
+          const currIsBridge = typeof s.id === 'string' && s.id.startsWith('seg_bridge_');
+          if (prevIsBridge && !currIsBridge) {
+            prevSeg.id = s.id || nextUid('seg');
+          }
+          const unifiedRev = shouldReset ? false : Boolean(prevSeg.pendingReverse || segRev);
+          const unifiedResnap = shouldReset ? false : Boolean(unifiedRev || prevSeg.pendingResnap || segResnap);
           prevSeg.latlngs = cleanPolylineCoords([...prevSeg.latlngs, ...pts.slice(1)], 1.5);
-          prevSeg.anchors = mergeAnchorsForSameMode(prevSeg.anchors, segAnchors, mode, { resetPendingReverse });
+          prevSeg.pendingReverse = unifiedRev;
+          prevSeg.pendingResnap = unifiedResnap;
+          prevSeg.anchors = mergeAnchorsForSameMode(prevSeg.anchors, segAnchors, mode, { resetPending: shouldReset })
+            .map(a => ({ ...a, pendingReverse: unifiedRev, pendingResnap: unifiedResnap }));
           continue;
         }
       }
@@ -227,7 +266,9 @@ window.App = (() => {
         id: s.id || nextUid('seg'),
         mode,
         latlngs: pts,
-        anchors: segAnchors
+        anchors: segAnchors,
+        pendingReverse: segRev,
+        pendingResnap: segResnap
       });
     }
 
@@ -854,7 +895,9 @@ window.App = (() => {
       segments: Array.isArray(hr.segments)
         ? hr.segments.map(seg => ({
             ...seg,
-            anchors: normalizeSegmentAnchors(seg.anchors, seg.mode, { resetPendingReverse: true })
+            pendingReverse: false,
+            pendingResnap: false,
+            anchors: normalizeSegmentAnchors(seg.anchors, seg.mode, { resetPending: true })
           }))
         : undefined
     }));
@@ -879,7 +922,7 @@ window.App = (() => {
     state.dest = parsed.dest;
     if (!state.dest.resolvedName) state.dest.resolvedName = state.dest.name;
     state.handRoutes = Array.isArray(parsed.handRoutes) ? parsed.handRoutes : [];
-    normalizeAllHandRoutes({ resetPendingReverse: true });
+    normalizeAllHandRoutes({ resetPending: true });
     state.options = parsed.options || { useHighways: false };
   }
 
@@ -950,6 +993,7 @@ window.App = (() => {
   }
 
   function loadMemoryFromModal() {
+    if (isReversingMemory) return;
     const raw = getMemoryRaw(activeMemorySlot);
     if (!raw) {
       alert(`メモリ${activeMemorySlot} にはまだルートが保存されていません。`);
@@ -962,6 +1006,265 @@ window.App = (() => {
       alert(`メモリ${activeMemorySlot} を読み込みました。`);
     } catch (e) {
       alert('メモリデータの読み込みに失敗しました。');
+    }
+  }
+
+  function extractFallbackAnchorsFromPolyline(pts, rawMode) {
+    const mode = normalizeMode(rawMode);
+    if (!Array.isArray(pts) || pts.length < 2) return [];
+    const extracted = Routing.extractMinimalHandAnchors
+      ? Routing.extractMinimalHandAnchors(pts, mode, 13)
+      : [];
+    if (Array.isArray(extracted) && extracted.length >= 2) {
+      return extracted.map(a => ({
+        lat: Number(Number(a.lat).toFixed(6)),
+        lng: Number(Number(a.lng).toFixed(6)),
+        heading: Number.isFinite(Number(a.bearing)) ? Number(a.bearing) : 0,
+        highway: mode === 'major_hwy' ? 'motorway' : 'primary',
+        snapped: true,
+        isFiller: Boolean(a.isFiller),
+        pendingReverse: false,
+        pendingResnap: false
+      }));
+    }
+    const p0 = pts[0];
+    const pLast = pts[pts.length - 1];
+    const h = Routing.bearingDeg(p0[0], p0[1], pLast[0], pLast[1]);
+    return [
+      {
+        lat: Number(p0[0].toFixed(6)),
+        lng: Number(p0[1].toFixed(6)),
+        heading: h,
+        highway: mode === 'major_hwy' ? 'motorway' : 'primary',
+        snapped: true,
+        isFiller: false,
+        pendingReverse: false,
+        pendingResnap: false
+      },
+      {
+        lat: Number(pLast[0].toFixed(6)),
+        lng: Number(pLast[1].toFixed(6)),
+        heading: h,
+        highway: mode === 'major_hwy' ? 'motorway' : 'primary',
+        snapped: true,
+        isFiller: false,
+        pendingReverse: false,
+        pendingResnap: false
+      }
+    ];
+  }
+
+  async function loadReversedMemoryFromModal() {
+    if (isReversingMemory) return;
+    const slot = activeMemorySlot;
+    const raw = getMemoryRaw(slot);
+    if (!raw) {
+      alert(`メモリ${slot} にはまだルートが保存されていません。`);
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      alert('メモリデータの読み込みに失敗しました。');
+      return;
+    }
+    if (!parsed || !parsed.start || !parsed.dest) {
+      alert('メモリデータの形式が不正です。');
+      return;
+    }
+
+    const revBtn = document.getElementById('btn-load-rev-memory');
+    const modalButtons = document.querySelectorAll('#memory-slot-modal button');
+    const origBtnHtml = revBtn ? revBtn.innerHTML : '';
+    isReversingMemory = true;
+    modalButtons.forEach(b => { b.disabled = true; });
+    if (revBtn) revBtn.textContent = '⏳ 帰りルートへ変換中...';
+
+    try {
+      const oldStart = parsed.start;
+      const oldDest = parsed.dest;
+      const options = parsed.options || { useHighways: false };
+      const useHighways = Boolean(options.useHighways === true);
+
+      let newDestName = oldStart.name || '';
+      let newDestResolved = oldStart.resolvedName || newDestName;
+      if (
+        String(newDestName).trim().startsWith('現在地') &&
+        Number.isFinite(Number(oldStart.lat)) &&
+        Number.isFinite(Number(oldStart.lng))
+      ) {
+        newDestName = `元の出発地 (${Number(oldStart.lat).toFixed(3)}, ${Number(oldStart.lng).toFixed(3)})`;
+        newDestResolved = newDestName;
+      }
+
+      const nextStart = {
+        ...oldDest,
+        id: 'start',
+        type: 'start',
+        name: oldDest.name || '',
+        resolvedName: oldDest.resolvedName || oldDest.name || '',
+        radius: oldDest.radius || 1000,
+        connected: true,
+        nearestMajorPoint: null
+      };
+      const nextDest = {
+        ...oldStart,
+        id: 'dest',
+        type: 'dest',
+        name: newDestName,
+        resolvedName: newDestResolved,
+        radius: oldStart.radius || 1000,
+        connected: true,
+        nearestMajorPoint: null
+      };
+      const nextWaypoints = [...(Array.isArray(parsed.waypoints) ? parsed.waypoints : [])]
+        .reverse()
+        .map(wp => ({
+          ...wp,
+          type: 'waypoint',
+          resolvedName: wp.resolvedName || wp.name || ''
+        }));
+
+      const savedHrs = (Array.isArray(parsed.handRoutes) ? parsed.handRoutes : [])
+        .map(h => rebuildHandRouteFlattened({ ...h }, { resetPending: true }))
+        .filter(Boolean)
+        .reverse();
+
+      const convertedHandRoutes = [];
+      let anyHandRouteFailed = false;
+
+      for (const hr of savedHrs) {
+        const coreSegs = (hr.segments || [])
+          .filter(s => !(typeof s.id === 'string' && s.id.startsWith('seg_bridge_')))
+          .reverse();
+        if (coreSegs.length === 0) continue;
+
+        const convertedCore = [];
+        for (const seg of coreSegs) {
+          const segMode = normalizeMode(seg.mode);
+          const revRawPts = cleanPolylineCoords([...(seg.latlngs || [])].reverse(), 1.5);
+          if (revRawPts.length < 2) continue;
+
+          if (segMode === 'major_hwy' || segMode === 'major_no_hwy') {
+            const srcAnchors = (Array.isArray(seg.anchors) && seg.anchors.length >= 2)
+              ? seg.anchors
+              : extractFallbackAnchorsFromPolyline(seg.latlngs, segMode);
+
+            let res = null;
+            try {
+              res = await Routing.resnapAndRerouteHandAnchors(srcAnchors, segMode, useHighways, 13, {
+                reverseDirection: true
+              });
+            } catch (err) {
+              res = null;
+            }
+
+            if (res && res.ok && Array.isArray(res.latlngs) && res.latlngs.length >= 2) {
+              convertedCore.push({
+                id: nextUid('seg'),
+                mode: segMode,
+                latlngs: cleanPolylineCoords(res.latlngs, 1.5),
+                anchors: normalizeSegmentAnchors(res.anchors, segMode, { resetPending: true }),
+                pendingReverse: false,
+                pendingResnap: false
+              });
+            } else {
+              anyHandRouteFailed = true;
+              const fallbackAnchors = extractFallbackAnchorsFromPolyline(revRawPts, segMode).map(a => ({
+                ...a,
+                pendingReverse: false,
+                pendingResnap: true
+              }));
+              convertedCore.push({
+                id: nextUid('seg'),
+                mode: segMode,
+                latlngs: revRawPts,
+                anchors: fallbackAnchors,
+                pendingReverse: false,
+                pendingResnap: true
+              });
+            }
+          } else {
+            let res = null;
+            try {
+              res = await Routing.matchHandStroke(revRawPts, 'unlock', useHighways, 13);
+            } catch (err) {
+              res = null;
+            }
+
+            if (res && res.ok && Array.isArray(res.latlngs) && res.latlngs.length >= 2) {
+              convertedCore.push({
+                id: nextUid('seg'),
+                mode: 'unlock',
+                latlngs: cleanPolylineCoords(res.latlngs, 1.5),
+                anchors: [],
+                pendingReverse: false,
+                pendingResnap: false
+              });
+            } else {
+              anyHandRouteFailed = true;
+              convertedCore.push({
+                id: nextUid('seg'),
+                mode: 'unlock',
+                latlngs: revRawPts,
+                anchors: [],
+                pendingReverse: false,
+                pendingResnap: true
+              });
+            }
+          }
+        }
+
+        if (convertedCore.length === 0) continue;
+
+        const stitched = [];
+        for (let k = 0; k < convertedCore.length; k++) {
+          const curr = convertedCore[k];
+          if (stitched.length > 0) {
+            const prev = stitched[stitched.length - 1];
+            const prevEnd = prev.latlngs[prev.latlngs.length - 1];
+            const currStart = curr.latlngs[0];
+            const gapM = Routing.haversineMeters(prevEnd[0], prevEnd[1], currStart[0], currStart[1]);
+            if (gapM > 22 && gapM <= 3500) {
+              const bridge = await buildBridgeSegmentIfNeeded(prevEnd, currStart, prev.mode, curr.mode, curr.mode);
+              if (bridge) stitched.push(bridge);
+            }
+          }
+          stitched.push(curr);
+        }
+
+        const rebuilt = rebuildHandRouteFlattened({
+          id: nextUid('hr'),
+          segments: stitched
+        }, { resetPending: false });
+        if (rebuilt) convertedHandRoutes.push(rebuilt);
+      }
+
+      clearComputedRouteCache();
+      pendingDraftStrokes = [];
+      draftLayerGroup.clearLayers();
+      state.start = nextStart;
+      state.waypoints = nextWaypoints;
+      state.dest = nextDest;
+      state.handRoutes = convertedHandRoutes;
+      state.options = options;
+      showAnchorMarkers = anyHandRouteFailed;
+
+      renderScreen1Lists();
+      autoSaveLastRoute();
+      closeMemoryModal();
+
+      if (anyHandRouteFailed) {
+        alert(`メモリ${slot} を逆走（帰りルート）で読み込みました。\n一部手書き区間の自動反転に失敗しました。画面②で矢印マークから調整してください。`);
+      } else {
+        alert(`メモリ${slot} を逆走（帰りルート）で読み込みました。`);
+      }
+    } finally {
+      isReversingMemory = false;
+      modalButtons.forEach(b => { b.disabled = false; });
+      if (revBtn) revBtn.innerHTML = origBtnHtml;
     }
   }
 
@@ -1186,12 +1489,22 @@ window.App = (() => {
     }
   }
 
-  function toggleAnchorReverse(seg, anchor) {
-    if (!anchor) return;
-    anchor.pendingReverse = !anchor.pendingReverse;
+  function toggleAnchorReverse(seg) {
+    if (!seg || !Array.isArray(seg.anchors) || seg.anchors.length === 0) return;
+    const curRev = Boolean(seg.pendingReverse || seg.anchors.some(a => a && a.pendingReverse));
+    const nextRev = !curRev;
+    // セグメント内の全アンカーを一斉トグルし、元の向きへ戻しても「吸着」完了まで pendingResnap=true を維持
+    seg.pendingReverse = nextRev;
+    seg.pendingResnap = true;
+    seg.anchors.forEach(a => {
+      if (!a) return;
+      a.pendingReverse = nextRev;
+      a.pendingResnap = true;
+    });
+
     showAnchorMarkers = true;
     if (!drawMode) {
-      drawMode = normalizeMode(seg && seg.mode ? seg.mode : 'major_no_hwy');
+      drawMode = normalizeMode(seg.mode || 'major_no_hwy');
       const banner = document.getElementById('draw-banner');
       if (banner) banner.style.display = 'flex';
       setDrawSubMode('inspect');
@@ -1211,20 +1524,27 @@ window.App = (() => {
         if (mode !== 'major_hwy' && mode !== 'major_no_hwy') return;
         if (!Array.isArray(seg.anchors) || seg.anchors.length === 0) return;
 
+        const segRev = Boolean(seg.pendingReverse || seg.anchors.some(a => a && a.pendingReverse));
+        const segResnap = Boolean(!segRev && (seg.pendingResnap || seg.anchors.some(a => a && a.pendingResnap)));
+
         seg.anchors.forEach(anchor => {
           if (!anchor || !Number.isFinite(anchor.lat) || !Number.isFinite(anchor.lng)) return;
-          const isRev = Boolean(anchor.pendingReverse);
           const baseH = Number.isFinite(anchor.heading) ? anchor.heading : 0;
-          const dispHeading = isRev
+          const dispHeading = segRev
             ? ((baseH + 180) % 360 + 360) % 360
             : ((baseH % 360) + 360) % 360;
-          const fill = isRev ? '#dc2626' : (mode === 'major_hwy' ? '#06b6d4' : '#f97316');
-          const stroke = isRev ? '#facc15' : '#ffffff';
-          const strokeW = isRev ? 2.8 : 2.4;
+
+          const baseModeColor = mode === 'major_hwy' ? '#06b6d4' : '#f97316';
+          const fill = segRev ? '#dc2626' : baseModeColor;
+          const stroke = (segRev || segResnap) ? '#facc15' : '#ffffff';
+          const strokeW = segResnap ? 3.1 : (segRev ? 2.8 : 2.4);
+          const stateClass = segRev
+            ? ' is-reversed'
+            : (segResnap ? ' is-resnap-pending' : '');
 
           const icon = L.divIcon({
             className: 'anchor-dir-icon-wrap',
-            html: `<div class="anchor-dir-hit${isRev ? ' is-reversed' : ''}" title="タップで進行方向を180°反転">
+            html: `<div class="anchor-dir-hit${stateClass}" title="タップでセグメント全体の向きを切替">
               <svg class="anchor-dir-svg" width="28" height="28" viewBox="0 0 28 28" style="transform:rotate(${dispHeading.toFixed(1)}deg);">
                 <polygon points="14,3 24,23 14,18.5 4,23" fill="${fill}" stroke="${stroke}" stroke-width="${strokeW}" stroke-linejoin="round"/>
               </svg>
@@ -1241,7 +1561,7 @@ window.App = (() => {
 
           marker.on('click', (e) => {
             if (e && L.DomEvent) L.DomEvent.stopPropagation(e);
-            toggleAnchorReverse(seg, anchor);
+            toggleAnchorReverse(seg);
           });
         });
       });
@@ -1370,9 +1690,17 @@ window.App = (() => {
       state.durationMin = routeRes.durationMin;
       state.engineLabel = routeRes.engineLabel;
       isRouteDirty = false;
-      showAnchorMarkers = false;
+      const keepPendingArrows = currentScreen === 2 && hasPendingAnchorChanges();
+      showAnchorMarkers = keepPendingArrows;
       if (currentScreen === 2 && drawMode && !hasPendingDrawChanges()) {
         closeDrawEditSession({ discardPending: false });
+      } else if (keepPendingArrows && !drawMode) {
+        const pendHr = state.handRoutes.find(h => (h.segments || []).some(s => s.pendingReverse || s.pendingResnap));
+        const pendSeg = pendHr && (pendHr.segments || []).find(s => s.pendingReverse || s.pendingResnap);
+        drawMode = normalizeMode(pendSeg ? pendSeg.mode : 'major_no_hwy');
+        const banner = document.getElementById('draw-banner');
+        if (banner) banner.style.display = 'flex';
+        setDrawSubMode('inspect');
       }
       drawAnchorMarkersOnly();
 
@@ -1619,16 +1947,20 @@ window.App = (() => {
     }
   }
 
-  function hasPendingReverseAnchors() {
+  function isSegmentPendingResnapOrReverse(seg) {
+    if (!seg) return false;
+    if (seg.pendingReverse === true || seg.pendingResnap === true) return true;
+    return Array.isArray(seg.anchors) && seg.anchors.some(a => a && (a.pendingReverse === true || a.pendingResnap === true));
+  }
+
+  function hasPendingAnchorChanges() {
     return (state.handRoutes || []).some(hr =>
-      (hr.segments || []).some(seg =>
-        Array.isArray(seg.anchors) && seg.anchors.some(a => a && a.pendingReverse === true)
-      )
+      (hr.segments || []).some(seg => isSegmentPendingResnapOrReverse(seg))
     );
   }
 
   function hasPendingDrawChanges() {
-    return pendingDraftStrokes.length > 0 || hasPendingReverseAnchors();
+    return pendingDraftStrokes.length > 0 || hasPendingAnchorChanges();
   }
 
   function redrawDraftLayer() {
@@ -1799,8 +2131,15 @@ window.App = (() => {
       draftLayerGroup.clearLayers();
       (state.handRoutes || []).forEach(hr => {
         (hr.segments || []).forEach(seg => {
+          seg.pendingReverse = false;
+          seg.pendingResnap = false;
           if (Array.isArray(seg.anchors)) {
-            seg.anchors.forEach(a => { if (a) a.pendingReverse = false; });
+            seg.anchors.forEach(a => {
+              if (a) {
+                a.pendingReverse = false;
+                a.pendingResnap = false;
+              }
+            });
           }
         });
       });
@@ -2049,6 +2388,9 @@ window.App = (() => {
       });
     }
 
+    const inheritedRev = kept.some(x => x.pendingReverse === true);
+    const inheritedResnap = Boolean(inheritedRev || kept.some(x => x.pendingResnap === true));
+
     if (kept.length === 0 || Routing.haversineMeters(kept[0].lat, kept[0].lng, startPt[0], startPt[1]) > 120) {
       const hStart = getTangentAtEnd(polyPts, false);
       kept.unshift({
@@ -2058,7 +2400,8 @@ window.App = (() => {
         highway: hwDefault,
         snapped: true,
         isFiller: false,
-        pendingReverse: false
+        pendingReverse: inheritedRev,
+        pendingResnap: inheritedResnap
       });
     }
     const lastKept = kept[kept.length - 1];
@@ -2072,7 +2415,8 @@ window.App = (() => {
           highway: hwDefault,
           snapped: true,
           isFiller: false,
-          pendingReverse: false
+          pendingReverse: inheritedRev,
+          pendingResnap: inheritedResnap
         });
       }
     }
@@ -2143,77 +2487,6 @@ window.App = (() => {
     const metersPerPixel = (156543.03392 * Math.cos((lat * Math.PI) / 180)) / Math.pow(2, zoom);
     const tapToleranceM = metersPerPixel * 28;
     return Math.max(250, Math.min(1800, tapToleranceM));
-  }
-
-  // --- 吸着前に逆向きストロークを順方向へ自動補正（上下線分離の逆走車線吸着を防止） ---
-  function orientRawStrokeForward(rawLatLngs, zoom) {
-    if (!Array.isArray(rawLatLngs) || rawLatLngs.length < 2) return rawLatLngs;
-    normalizeAllHandRoutes();
-
-    const rawStart = rawLatLngs[0];
-    const rawEnd = rawLatLngs[rawLatLngs.length - 1];
-    const thresholdM = getSnapThresholdMeters(rawStart[0], zoom);
-
-    // 1. 既存チェーンの末尾へ後ろから逆向きに繋げた場合（rawEnd が既存線終端付近、rawStart は離れている）
-    for (const hr of state.handRoutes) {
-      const hitStart = findNearestOnSegmentedRoute(rawStart, hr);
-      const hitEnd = findNearestOnSegmentedRoute(rawEnd, hr);
-      if (hitEnd.distM <= thresholdM && hitStart.distM > thresholdM) {
-        if (hitEnd.globalPos >= hitEnd.totalSpan * 0.75) {
-          return [...rawLatLngs].reverse();
-        }
-      }
-      // 既存チェーンの先頭からさらに手前（出発地側）へ逆向きに伸ばした場合（rawStart が既存線先頭付近）
-      if (hitStart.distM <= thresholdM && hitEnd.distM > thresholdM) {
-        if (hitStart.globalPos <= hitStart.totalSpan * 0.25) {
-          // 出発地側へ伸ばしたか目的地側へ伸ばしたかを判定
-          const baseOrigin = [state.start.lat, state.start.lng];
-          const dEndToOrigin = Routing.haversineMeters(rawEnd[0], rawEnd[1], baseOrigin[0], baseOrigin[1]);
-          const dStartToOrigin = Routing.haversineMeters(rawStart[0], rawStart[1], baseOrigin[0], baseOrigin[1]);
-          if (dEndToOrigin + 300 < dStartToOrigin) {
-            return [...rawLatLngs].reverse();
-          }
-        }
-      }
-    }
-
-    // 2. 既存線に接していない新規ストロークが目的地側→出発地側へ逆向きに引かれた場合
-    const basePoints = [
-      state.start,
-      ...(state.waypoints || []),
-      state.dest
-    ].filter(p => p && Number.isFinite(p.lat) && Number.isFinite(p.lng));
-
-    if (basePoints.length >= 2 && Routing.polylineLengthMeters(rawLatLngs) >= 400) {
-      const midPt = rawLatLngs[Math.floor(rawLatLngs.length / 2)];
-      let bestLegIdx = 0;
-      let bestDist = Infinity;
-      for (let i = 0; i < basePoints.length - 1; i++) {
-        const seg = Routing.pointToSegmentMeters(
-          midPt[0], midPt[1],
-          basePoints[i].lat, basePoints[i].lng,
-          basePoints[i + 1].lat, basePoints[i + 1].lng
-        );
-        if (seg.dist < bestDist) {
-          bestDist = seg.dist;
-          bestLegIdx = i;
-        }
-      }
-      const legA = [basePoints[bestLegIdx].lat, basePoints[bestLegIdx].lng];
-      const legB = [basePoints[bestLegIdx + 1].lat, basePoints[bestLegIdx + 1].lng];
-      const distNormal =
-        Routing.haversineMeters(legA[0], legA[1], rawStart[0], rawStart[1]) +
-        Routing.haversineMeters(rawEnd[0], rawEnd[1], legB[0], legB[1]);
-      const distReversed =
-        Routing.haversineMeters(legA[0], legA[1], rawEnd[0], rawEnd[1]) +
-        Routing.haversineMeters(rawStart[0], rawStart[1], legB[0], legB[1]);
-
-      if (distReversed + 600 < distNormal) {
-        return [...rawLatLngs].reverse();
-      }
-    }
-
-    return rawLatLngs;
   }
 
   async function buildBridgeSegmentIfNeeded(ptA, ptB, modeA, modeB, bridgeMode) {
@@ -2713,40 +2986,46 @@ window.App = (() => {
 
       const useHighways = Boolean(state.options && state.options.useHighways === true);
 
-      // 1. 向き反転予約（pendingReverse === true）がある各セグメント：
-      //    既存ルート座標（seg.latlngs）および隣接ブリッジ（seg_bridge_...）を一旦破棄し、アンカー配列のみから反対車線へゼロベース再接続
+      // 1. 反転予約（pendingReverse）または再吸着予約（pendingResnap）がある各セグメント：
+      //    既存ルート座標（seg.latlngs）および隣接ブリッジ（seg_bridge_...）を一旦破棄し、アンカー配列のみから本線車線へゼロベース再接続
       normalizeAllHandRoutes();
       for (const hr of state.handRoutes) {
         if (!Array.isArray(hr.segments) || hr.segments.length === 0) continue;
-        const revIndices = new Set();
+        const targetIndices = new Set();
         hr.segments.forEach((s, idx) => {
-          if (Array.isArray(s.anchors) && s.anchors.some(a => a && a.pendingReverse === true)) {
-            revIndices.add(idx);
+          if (isSegmentPendingResnapOrReverse(s)) {
+            targetIndices.add(idx);
           }
         });
-        if (revIndices.size === 0) continue;
+        if (targetIndices.size === 0) continue;
 
-        // 失敗時の安全な復旧用バックアップ（復旧時は矢印の向きも元の線と一致する pendingReverse:false に戻す）
+        // 失敗時の安全な復旧用バックアップ（復旧時は pendingReverse:false, pendingResnap:false に戻す）
         const backupSegments = hr.segments.map(s => ({
           id: s.id,
           mode: s.mode,
+          pendingReverse: false,
+          pendingResnap: false,
           latlngs: Array.isArray(s.latlngs) ? s.latlngs.map(p => [p[0], p[1]]) : [],
-          anchors: normalizeSegmentAnchors(s.anchors, s.mode, { resetPendingReverse: true })
+          anchors: normalizeSegmentAnchors(s.anchors, s.mode, { resetPending: true })
         }));
 
-        // 対象セグメントに隣接する古い自動ブリッジを破棄し、対象セグメントの旧ルート座標も一旦空にする
         const coreSegs = [];
-        const coreRevIndices = new Set();
+        const coreTargetEntries = [];
         hr.segments.forEach((s, idx) => {
           const isBridge = typeof s.id === 'string' && s.id.startsWith('seg_bridge_');
-          if (isBridge && (revIndices.has(idx - 1) || revIndices.has(idx + 1))) {
+          if (isBridge && (targetIndices.has(idx - 1) || targetIndices.has(idx + 1))) {
             return;
           }
-          if (revIndices.has(idx)) {
-            coreRevIndices.add(coreSegs.length);
+          if (targetIndices.has(idx)) {
+            const shouldReverseDir = Boolean(
+              s.pendingReverse || (Array.isArray(s.anchors) && s.anchors.some(a => a && a.pendingReverse))
+            );
+            coreTargetEntries.push({ coreIdx: coreSegs.length, reverseDirection: shouldReverseDir });
             coreSegs.push({
               id: s.id,
               mode: s.mode,
+              pendingReverse: false,
+              pendingResnap: false,
               latlngs: [], // 旧Uターン座標を破棄
               anchors: (s.anchors || []).map(a => ({ ...a }))
             });
@@ -2756,8 +3035,8 @@ window.App = (() => {
         });
 
         let failedReason = null;
-        for (const cIdx of coreRevIndices) {
-          const seg = coreSegs[cIdx];
+        for (const entry of coreTargetEntries) {
+          const seg = coreSegs[entry.coreIdx];
           const anchorsOnly = (seg.anchors || []).map(a => ({
             lat: a.lat,
             lng: a.lng,
@@ -2765,15 +3044,24 @@ window.App = (() => {
             highway: a.highway || '',
             snapped: Boolean(a.snapped),
             isFiller: Boolean(a.isFiller),
-            pendingReverse: Boolean(a.pendingReverse)
+            pendingReverse: entry.reverseDirection,
+            pendingResnap: true
           }));
 
-          const res = await Routing.resnapAndRerouteHandAnchors(anchorsOnly, seg.mode, useHighways, map.getZoom());
+          const res = await Routing.resnapAndRerouteHandAnchors(
+            anchorsOnly,
+            seg.mode,
+            useHighways,
+            map.getZoom(),
+            { reverseDirection: entry.reverseDirection }
+          );
           if (res && res.ok && Array.isArray(res.latlngs) && res.latlngs.length >= 2) {
             seg.latlngs = cleanPolylineCoords(res.latlngs, 1.5);
-            seg.anchors = normalizeSegmentAnchors(res.anchors, seg.mode, { resetPendingReverse: true });
+            seg.anchors = normalizeSegmentAnchors(res.anchors, seg.mode, { resetPending: true });
+            seg.pendingReverse = false;
+            seg.pendingResnap = false;
           } else {
-            failedReason = (res && res.reason) || '反対車線へのルート再接続に失敗しました。';
+            failedReason = (res && res.reason) || '本線車線へのルート再接続に失敗しました。';
             break;
           }
         }
@@ -2808,21 +3096,21 @@ window.App = (() => {
         rebuildHandRouteFlattened(hr);
       }
 
-      // 2. 仮線（pendingDraftStrokes）を順番に orientRawStrokeForward -> matchHandStroke -> mergeOrReplaceHandRoute で吸着・結合
+      // 2. 仮線（pendingDraftStrokes）は自動逆転補正を行わず、なぞった方向のまま順番に matchHandStroke -> mergeOrReplaceHandRoute で吸着・結合
       if (pendingDraftStrokes.length > 0) {
         const draftsToProcess = [...pendingDraftStrokes];
         pendingDraftStrokes = [];
         for (const draft of draftsToProcess) {
           try {
-            const orientedRaw = orientRawStrokeForward(draft.rawLatLngs, draft.zoom);
-            const matchRes = await Routing.matchHandStroke(orientedRaw, draft.mode, useHighways, draft.zoom);
+            const rawStroke = draft.rawLatLngs;
+            const matchRes = await Routing.matchHandStroke(rawStroke, draft.mode, useHighways, draft.zoom);
             if (!matchRes || !matchRes.ok) {
               alert((matchRes && matchRes.reason) || '道路へのルート吸着に失敗しました。');
               continue;
             }
             await mergeOrReplaceHandRoute(
               draft.mode,
-              orientedRaw,
+              rawStroke,
               matchRes.latlngs,
               draft.zoom,
               matchRes.anchors || []
@@ -3197,6 +3485,7 @@ window.App = (() => {
     closeMemoryModal,
     saveMemoryFromModal,
     loadMemoryFromModal,
+    loadReversedMemoryFromModal,
     setCurrentLocationAsStart,
     pasteGoogleMapsDest,
     resetAllInputs,
