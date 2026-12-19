@@ -75,7 +75,6 @@ window.App = (() => {
   let drawMode = null;
   let drawSubMode = null; // 'draw' | 'erase' | 'inspect' | null
   let pendingDraftStrokes = []; // { id, mode, rawLatLngs, zoom }
-  let pendingEraseRects = [];   // { id, bbox, zoom }
   let showAnchorMarkers = false;
   let isCommittingDrawChanges = false;
   let isDrawing = false;
@@ -95,9 +94,9 @@ window.App = (() => {
   map.createPane('anchorMarkerPane');
   map.getPane('anchorMarkerPane').style.zIndex = '620';
 
-  L.tileLayer('https://cyberjapandata.gsi.go.jp/xyz/pale/{z}/{x}/{y}.png', {
-    attribution: '<a href="https://maps.gsi.go.jp/development/ichiran.html" target="_blank" rel="noopener">地理院タイル（淡色地図）</a>',
-    maxNativeZoom: 18,
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors',
+    maxNativeZoom: 19,
     maxZoom: 19,
     className: 'monochrome-tiles'
   }).addTo(map);
@@ -839,7 +838,6 @@ window.App = (() => {
     isRouteDirty = false;
     showAnchorMarkers = false;
     pendingDraftStrokes = [];
-    pendingEraseRects = [];
     closeSearchDropdown();
     handRouteLayerGroup.clearLayers();
     draftLayerGroup.clearLayers();
@@ -1064,10 +1062,24 @@ window.App = (() => {
   }
 
   async function handleScreen2PrimaryButton() {
-    if (isComputingRoute) return;
+    if (isComputingRoute || isCommittingDrawChanges) return;
     if (!hasValidCoords(state.start) || !hasValidCoords(state.dest)) {
       alert('出発地と目的地を設定してください。');
       goToScreen(1);
+      return;
+    }
+    if (hasPendingDrawChanges()) {
+      if (!drawMode) {
+        const lastHr = state.handRoutes[state.handRoutes.length - 1];
+        const lastSeg = lastHr && Array.isArray(lastHr.segments) ? lastHr.segments[lastHr.segments.length - 1] : null;
+        drawMode = normalizeMode(lastSeg ? lastSeg.mode : 'major_no_hwy');
+        setDrawSubMode('inspect');
+      } else {
+        updateDrawBannerState();
+      }
+      const banner = document.getElementById('draw-banner');
+      if (banner) banner.style.display = 'flex';
+      alert('未反映の手書き線または向き反転があります。先に上部バナーの「吸着」を押してください。');
       return;
     }
     const needsCalc = isRouteDirty || !state.autoRouteLatLngs || state.autoRouteLatLngs.length < 2;
@@ -1570,7 +1582,6 @@ window.App = (() => {
     if (!confirm(`登録済みの手書き経由ルート（${segCount}区間）をすべて削除しますか？`)) return;
     state.handRoutes = [];
     pendingDraftStrokes = [];
-    pendingEraseRects = [];
     showAnchorMarkers = false;
     handRouteLayerGroup.clearLayers();
     draftLayerGroup.clearLayers();
@@ -1617,7 +1628,7 @@ window.App = (() => {
   }
 
   function hasPendingDrawChanges() {
-    return pendingDraftStrokes.length > 0 || pendingEraseRects.length > 0 || hasPendingReverseAnchors();
+    return pendingDraftStrokes.length > 0 || hasPendingReverseAnchors();
   }
 
   function redrawDraftLayer() {
@@ -1660,23 +1671,6 @@ window.App = (() => {
           interactive: false
         }).addTo(draftLayerGroup);
       }
-    });
-
-    pendingEraseRects.forEach(er => {
-      if (!er || !er.bbox) return;
-      const bounds = [
-        [er.bbox.minLat, er.bbox.minLng],
-        [er.bbox.maxLat, er.bbox.maxLng]
-      ];
-      L.rectangle(bounds, {
-        pane: 'draftPane',
-        color: '#dc2626',
-        weight: 2.5,
-        dashArray: '6, 5',
-        fillColor: '#dc2626',
-        fillOpacity: 0.16,
-        interactive: false
-      }).addTo(draftLayerGroup);
     });
   }
 
@@ -1802,7 +1796,6 @@ window.App = (() => {
   function closeDrawEditSession({ discardPending = false } = {}) {
     if (discardPending) {
       pendingDraftStrokes = [];
-      pendingEraseRects = [];
       draftLayerGroup.clearLayers();
       (state.handRoutes || []).forEach(hr => {
         (hr.segments || []).forEach(seg => {
@@ -2011,13 +2004,22 @@ window.App = (() => {
     };
   }
 
-  function distancePointToPolylineM(lat, lng, polyPts) {
-    if (!Array.isArray(polyPts) || polyPts.length === 0) return Infinity;
-    if (polyPts.length === 1) return Routing.haversineMeters(lat, lng, polyPts[0][0], polyPts[0][1]);
-    let best = Infinity;
+  function projectPointToPolyline(lat, lng, polyPts) {
+    if (!Array.isArray(polyPts) || polyPts.length < 2) {
+      return { dist: Infinity, segIdx: 0, t: 0, projLat: lat, projLng: lng };
+    }
+    let best = { dist: Infinity, segIdx: 0, t: 0, projLat: lat, projLng: lng };
     for (let i = 0; i < polyPts.length - 1; i++) {
       const seg = Routing.pointToSegmentMeters(lat, lng, polyPts[i][0], polyPts[i][1], polyPts[i + 1][0], polyPts[i + 1][1]);
-      if (seg.dist < best) best = seg.dist;
+      if (seg.dist < best.dist) {
+        best = {
+          dist: seg.dist,
+          segIdx: i,
+          t: seg.t,
+          projLat: Number(seg.projLat.toFixed(6)),
+          projLng: Number(seg.projLng.toFixed(6))
+        };
+      }
     }
     return best;
   }
@@ -2027,14 +2029,27 @@ window.App = (() => {
     if (mode !== 'major_hwy' && mode !== 'major_no_hwy') return [];
     if (!Array.isArray(polyPts) || polyPts.length < 2) return [];
     const norm = normalizeSegmentAnchors(origAnchors, mode);
-    if (norm.length === 0) return [];
-
-    const kept = norm.filter(a => distancePointToPolylineM(a.lat, a.lng, polyPts) <= 120);
     const startPt = polyPts[0];
     const endPt = polyPts[polyPts.length - 1];
-    const hwDefault = mode === 'major_hwy' ? 'motorway' : (norm[0].highway || 'primary');
+    const hwDefault = mode === 'major_hwy' ? 'motorway' : ((norm[0] && norm[0].highway) || 'primary');
 
-    if (kept.length === 0 || Routing.haversineMeters(kept[0].lat, kept[0].lng, startPt[0], startPt[1]) > 160) {
+    const kept = [];
+    for (const a of norm) {
+      const proj = projectPointToPolyline(a.lat, a.lng, polyPts);
+      if (proj.dist > 45) continue;
+      // カット断面の外側（切り落とした側）に残っていたアンカーが端点で拾われるのを防止
+      const atClippedStart = proj.segIdx === 0 && proj.t <= 0.001;
+      const atClippedEnd = proj.segIdx === polyPts.length - 2 && proj.t >= 0.999;
+      if ((atClippedStart || atClippedEnd) && proj.dist > 15) continue;
+
+      kept.push({
+        ...a,
+        lat: proj.dist > 2 ? proj.projLat : a.lat,
+        lng: proj.dist > 2 ? proj.projLng : a.lng
+      });
+    }
+
+    if (kept.length === 0 || Routing.haversineMeters(kept[0].lat, kept[0].lng, startPt[0], startPt[1]) > 120) {
       const hStart = getTangentAtEnd(polyPts, false);
       kept.unshift({
         lat: startPt[0],
@@ -2047,9 +2062,9 @@ window.App = (() => {
       });
     }
     const lastKept = kept[kept.length - 1];
-    if (!lastKept || Routing.haversineMeters(lastKept.lat, lastKept.lng, endPt[0], endPt[1]) > 160) {
+    if (!lastKept || Routing.haversineMeters(lastKept.lat, lastKept.lng, endPt[0], endPt[1]) > 120) {
       const hEnd = getTangentAtEnd(polyPts, true);
-      if (Routing.haversineMeters(kept[0].lat, kept[0].lng, endPt[0], endPt[1]) >= 25 || kept.length === 1) {
+      if (Routing.haversineMeters(kept[0].lat, kept[0].lng, endPt[0], endPt[1]) >= 20 || kept.length === 1) {
         kept.push({
           lat: endPt[0],
           lng: endPt[1],
@@ -2382,13 +2397,14 @@ window.App = (() => {
     }
   }
 
-  // --- 四角エリアによる手書きルート部分削除・分断・主要道自動再接続 ---
+  // --- 四角エリアによる手書きルート即時削除・先端/終端カット・中間2本分断（通信なし同期処理） ---
+  const MIN_ERASE_REMAINING_METERS = 50;
+
   function isPointInBBox(pt, bbox) {
     return pt[0] >= bbox.minLat && pt[0] <= bbox.maxLat && pt[1] >= bbox.minLng && pt[1] <= bbox.maxLng;
   }
 
-  function segmentIntersectsBBox(a, b, bbox) {
-    if (isPointInBBox(a, bbox) || isPointInBBox(b, bbox)) return true;
+  function clipSegmentIntervalInBBox(a, b, bbox) {
     let t0 = 0;
     let t1 = 1;
     const dx = b[1] - a[1];
@@ -2401,19 +2417,24 @@ window.App = (() => {
     ];
     for (const [p, q] of checks) {
       if (Math.abs(p) < 1e-12) {
-        if (q < 0) return false;
+        if (q < 0) return null;
       } else {
         const r = q / p;
         if (p < 0) {
-          if (r > t1) return false;
+          if (r > t1) return null;
           if (r > t0) t0 = r;
         } else {
-          if (r < t0) return false;
+          if (r < t0) return null;
           if (r < t1) t1 = r;
         }
       }
     }
-    return t0 <= t1;
+    return t0 <= t1 ? { t0, t1 } : null;
+  }
+
+  function segmentIntersectsBBox(a, b, bbox) {
+    if (isPointInBBox(a, bbox) || isPointInBBox(b, bbox)) return true;
+    return clipSegmentIntervalInBBox(a, b, bbox) !== null;
   }
 
   function polylineTouchesBBox(pts, bbox) {
@@ -2443,167 +2464,122 @@ window.App = (() => {
     return Routing.bearingDeg(pts[0][0], pts[0][1], pts[idx][0], pts[idx][1]);
   }
 
-  async function applyRectEraseToHandRoutes(bbox, zoom) {
+  function applyRectEraseToHandRoutesSync(bbox) {
     normalizeAllHandRoutes();
     if (state.handRoutes.length === 0) return false;
 
-    const useHighways = Boolean(state.options && state.options.useHighways === true);
     let anyModified = false;
     const nextHandRoutes = [];
 
+    const flushChain = (chainSegs, preferredId = null) => {
+      if (!chainSegs || chainSegs.length === 0) return;
+      const trimmed = [...chainSegs];
+      while (trimmed.length > 0 && typeof trimmed[0].id === 'string' && trimmed[0].id.startsWith('seg_bridge_')) {
+        trimmed.shift();
+      }
+      while (trimmed.length > 0 && typeof trimmed[trimmed.length - 1].id === 'string' && trimmed[trimmed.length - 1].id.startsWith('seg_bridge_')) {
+        trimmed.pop();
+      }
+      if (trimmed.length === 0) return;
+      const rebuilt = rebuildHandRouteFlattened({
+        id: preferredId || nextUid('hr'),
+        segments: trimmed
+      });
+      if (rebuilt && Routing.polylineLengthMeters(rebuilt.latlngs) >= MIN_ERASE_REMAINING_METERS) {
+        nextHandRoutes.push(rebuilt);
+      }
+    };
+
     for (const hr of state.handRoutes) {
-      const nextSegs = [];
-      let prevSegTrimmedEnd = false;
+      let currentChain = [];
+      let usedOriginalHrId = false;
+      const takeHrId = () => {
+        if (!usedOriginalHrId) {
+          usedOriginalHrId = true;
+          return hr.id;
+        }
+        return nextUid('hr');
+      };
 
       for (const seg of (hr.segments || [])) {
         const pts = seg.latlngs || [];
         if (pts.length < 2) continue;
 
-        const inside = pts.map(p => isPointInBBox(p, bbox));
-        let touchesBox = inside.some(Boolean);
-        let firstCrossEdge = -1;
-        let lastCrossEdge = -1;
-
+        const hits = [];
         for (let i = 0; i < pts.length - 1; i++) {
-          if (segmentIntersectsBBox(pts[i], pts[i + 1], bbox)) {
-            touchesBox = true;
-            if (firstCrossEdge === -1) firstCrossEdge = i;
-            lastCrossEdge = i;
+          const clip = clipSegmentIntervalInBBox(pts[i], pts[i + 1], bbox);
+          if (clip) {
+            hits.push({ idx: i, t0: clip.t0, t1: clip.t1 });
           }
         }
 
-        if (!touchesBox) {
-          nextSegs.push(seg);
-          prevSegTrimmedEnd = false;
+        if (hits.length === 0) {
+          currentChain.push(seg);
           continue;
         }
 
         anyModified = true;
-        const allInside = inside.every(Boolean);
-        if (allInside) {
-          // 3. 区間全体が四角内 -> 削除
-          prevSegTrimmedEnd = false;
-          continue;
-        }
+        const firstHit = hits[0];
+        const lastHit = hits[hits.length - 1];
 
-        const startIn = inside[0];
-        const endIn = inside[pts.length - 1];
-
-        if (startIn && endIn) {
-          // 両端とも四角内の場合は区間削除
-          prevSegTrimmedEnd = false;
-          continue;
-        }
-
-        if (startIn && !endIn) {
-          // 2. 始点側が四角内 -> 先端部分を単純カット
-          let firstOutIdx = 0;
-          while (firstOutIdx < pts.length && inside[firstOutIdx]) firstOutIdx++;
-          const remaining = cleanPolylineCoords(pts.slice(firstOutIdx), 1.5);
-          if (remaining.length >= 2) {
-            // 直前のセグメントも末尾がカットされていて接続していた場合は橋渡し
-            if (prevSegTrimmedEnd && nextSegs.length > 0) {
-              const prevS = nextSegs[nextSegs.length - 1];
-              const bridge = await buildBridgeSegmentIfNeeded(
-                prevS.latlngs[prevS.latlngs.length - 1],
-                remaining[0],
-                prevS.mode,
-                seg.mode,
-                seg.mode
-              );
-              if (bridge) nextSegs.push(bridge);
-            }
-            nextSegs.push({
-              id: seg.id,
-              mode: seg.mode,
-              latlngs: remaining,
-              anchors: filterAnchorsForPolyline(seg.anchors, remaining, seg.mode)
-            });
-          }
-          prevSegTrimmedEnd = false;
-          continue;
-        }
-
-        if (!startIn && endIn) {
-          // 2. 終点側が四角内 -> 終端部分を単純カット
-          let lastOutIdx = pts.length - 1;
-          while (lastOutIdx >= 0 && inside[lastOutIdx]) lastOutIdx--;
-          const remaining = cleanPolylineCoords(pts.slice(0, lastOutIdx + 1), 1.5);
-          if (remaining.length >= 2) {
-            nextSegs.push({
-              id: seg.id,
-              mode: seg.mode,
-              latlngs: remaining,
-              anchors: filterAnchorsForPolyline(seg.anchors, remaining, seg.mode)
-            });
-            prevSegTrimmedEnd = true;
-          } else {
-            prevSegTrimmedEnd = false;
-          }
-          continue;
-        }
-
-        // 1. 区間の中間だけが四角内（始点・終点ともに四角外）-> 分断して主要道へ再吸着・滑らか再接続
-        let firstInIdx = inside.findIndex(Boolean);
-        let lastInIdx = -1;
-        for (let i = inside.length - 1; i >= 0; i--) {
-          if (inside[i]) {
-            lastInIdx = i;
-            break;
+        // 最初の進入点より前の部分（50m未満の切れ端は破棄）
+        let beforePts = [];
+        const startInside = isPointInBBox(pts[0], bbox) || (firstHit.idx === 0 && firstHit.t0 <= 1e-6);
+        if (!startInside) {
+          const a = pts[firstHit.idx];
+          const b = pts[firstHit.idx + 1];
+          const entryPt = [
+            Number((a[0] + (b[0] - a[0]) * firstHit.t0).toFixed(6)),
+            Number((a[1] + (b[1] - a[1]) * firstHit.t0).toFixed(6))
+          ];
+          const candBefore = cleanPolylineCoords([...pts.slice(0, firstHit.idx + 1), entryPt], 1.5);
+          if (candBefore.length >= 2 && Routing.polylineLengthMeters(candBefore) >= MIN_ERASE_REMAINING_METERS) {
+            beforePts = candBefore;
           }
         }
 
-        let beforePts;
-        let afterPts;
-        if (firstInIdx !== -1 && lastInIdx !== -1) {
-          beforePts = pts.slice(0, firstInIdx);
-          afterPts = pts.slice(lastInIdx + 1);
-        } else {
-          // 頂点はすべて外だが直線エッジが四角を貫通した場合
-          beforePts = pts.slice(0, firstCrossEdge + 1);
-          afterPts = pts.slice(lastCrossEdge + 1);
+        // 最後の脱出点より後の部分（50m未満の切れ端は破棄）
+        let afterPts = [];
+        const endInside = isPointInBBox(pts[pts.length - 1], bbox) || (lastHit.idx === pts.length - 2 && lastHit.t1 >= 1 - 1e-6);
+        if (!endInside) {
+          const a = pts[lastHit.idx];
+          const b = pts[lastHit.idx + 1];
+          const exitPt = [
+            Number((a[0] + (b[0] - a[0]) * lastHit.t1).toFixed(6)),
+            Number((a[1] + (b[1] - a[1]) * lastHit.t1).toFixed(6))
+          ];
+          const candAfter = cleanPolylineCoords([exitPt, ...pts.slice(lastHit.idx + 1)], 1.5);
+          if (candAfter.length >= 2 && Routing.polylineLengthMeters(candAfter) >= MIN_ERASE_REMAINING_METERS) {
+            afterPts = candAfter;
+          }
         }
 
-        if (beforePts.length === 0 || afterPts.length === 0) {
-          prevSegTrimmedEnd = false;
-          continue;
-        }
-
-        const entryPt = beforePts[beforePts.length - 1];
-        const exitPt = afterPts[0];
-        const entryBearing = getTangentAtEnd(beforePts, true);
-        const exitBearing = getTangentAtEnd(afterPts, false);
-
-        const reconnected = await Routing.reconnectSplitSegment(
-          entryPt,
-          exitPt,
-          entryBearing,
-          exitBearing,
-          seg.mode,
-          useHighways,
-          zoom
-        );
-
-        const stitched = cleanPolylineCoords([
-          ...beforePts,
-          ...(Array.isArray(reconnected) ? reconnected : [entryPt, exitPt]),
-          ...afterPts
-        ], 1.5);
-
-        if (stitched.length >= 2) {
-          nextSegs.push({
-            id: seg.id,
+        if (beforePts.length >= 2) {
+          currentChain.push({
+            id: nextUid('seg'),
             mode: seg.mode,
-            latlngs: stitched,
-            anchors: filterAnchorsForPolyline(seg.anchors, stitched, seg.mode)
+            latlngs: beforePts,
+            anchors: filterAnchorsForPolyline(seg.anchors, beforePts, seg.mode)
           });
         }
-        prevSegTrimmedEnd = false;
+        // 消去箇所でチェーンを一旦確定して分断（空中直線ワープを防止し独立した handRoute にする）
+        if (currentChain.length > 0) {
+          flushChain(currentChain, takeHrId());
+          currentChain = [];
+        }
+
+        if (afterPts.length >= 2) {
+          currentChain.push({
+            id: nextUid('seg'),
+            mode: seg.mode,
+            latlngs: afterPts,
+            anchors: filterAnchorsForPolyline(seg.anchors, afterPts, seg.mode)
+          });
+        }
       }
 
-      if (nextSegs.length > 0) {
-        const rebuilt = rebuildHandRouteFlattened({ id: hr.id, segments: nextSegs });
-        if (rebuilt) nextHandRoutes.push(rebuilt);
+      if (currentChain.length > 0) {
+        flushChain(currentChain, takeHrId());
       }
     }
 
@@ -2618,7 +2594,6 @@ window.App = (() => {
     isDrawing = false;
     const p1 = rectStartPx;
     const p2 = rectEndPx;
-    const currentZoom = map.getZoom();
     rectStartPx = null;
     rectEndPx = null;
     drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
@@ -2634,28 +2609,37 @@ window.App = (() => {
       maxLng: Math.max(ll1.lng, ll2.lng)
     };
 
-    // 1. 未吸着の仮線（pendingDraftStrokes）と交差・包含する場合はその場で即座に削除
+    // 1. 未吸着の仮線（pendingDraftStrokes）と交差・包含する場合は即削除
+    let draftModified = false;
     if (pendingDraftStrokes.length > 0) {
+      const beforeCount = pendingDraftStrokes.length;
       pendingDraftStrokes = pendingDraftStrokes.filter(
         draft => !polylineTouchesBBox(draft.rawLatLngs, bbox)
       );
+      draftModified = pendingDraftStrokes.length !== beforeCount;
     }
 
-    // 2. 確定済みの手書きルート（state.handRoutes）と交差・包含する場合は保留キュー（pendingEraseRects）へ追加
-    normalizeAllHandRoutes();
-    const hitsConfirmedRoute = (state.handRoutes || []).some(hr =>
-      (hr.segments || []).some(seg => polylineTouchesBBox(seg.latlngs, bbox))
-    );
-    if (hitsConfirmedRoute) {
-      pendingEraseRects.push({
-        id: 'erect_' + Date.now() + '_' + Math.floor(Math.random() * 1000),
-        bbox,
-        zoom: currentZoom
-      });
-    }
+    // 2. 確定済みの手書きルート（state.handRoutes）も保留せず通信なしで即時カット・分断
+    const confirmedModified = applyRectEraseToHandRoutesSync(bbox);
 
-    redrawDraftLayer();
-    updateDrawBannerState();
+    if (draftModified || confirmedModified) {
+      drawHandRoutesOnly();
+      redrawDraftLayer();
+      updateDrawBannerState();
+      autoSaveLastRoute();
+
+      if (confirmedModified) {
+        if (currentScreen === 2) {
+          markRouteNeedsRecalc();
+        } else if (currentScreen === 3) {
+          shouldFitBoundsNextRender = false;
+          renderAllMapElements();
+        }
+      }
+    } else {
+      redrawDraftLayer();
+      updateDrawBannerState();
+    }
   }
 
   function finishStroke() {
@@ -2729,49 +2713,79 @@ window.App = (() => {
 
       const useHighways = Boolean(state.options && state.options.useHighways === true);
 
-      // 1. 保留中の範囲修正（pendingEraseRects）を確定済み手書きルートへ順次適用
-      if (pendingEraseRects.length > 0) {
-        const rectsToApply = [...pendingEraseRects];
-        pendingEraseRects = [];
-        for (const er of rectsToApply) {
-          await applyRectEraseToHandRoutes(er.bbox, er.zoom);
-        }
-      }
-
-      // 2. 向き反転予約（pendingReverse === true）がある各セグメントを反対車線へ再スナップ＆再計算（隣接繋ぎ目整合含む）
+      // 1. 向き反転予約（pendingReverse === true）がある各セグメント：
+      //    既存ルート座標（seg.latlngs）および隣接ブリッジ（seg_bridge_...）を一旦破棄し、アンカー配列のみから反対車線へゼロベース再接続
       normalizeAllHandRoutes();
       for (const hr of state.handRoutes) {
         if (!Array.isArray(hr.segments) || hr.segments.length === 0) continue;
-        const anySegHasRev = hr.segments.some(
-          s => Array.isArray(s.anchors) && s.anchors.some(a => a && a.pendingReverse === true)
-        );
-        if (!anySegHasRev) continue;
+        const revIndices = new Set();
+        hr.segments.forEach((s, idx) => {
+          if (Array.isArray(s.anchors) && s.anchors.some(a => a && a.pendingReverse === true)) {
+            revIndices.add(idx);
+          }
+        });
+        if (revIndices.size === 0) continue;
 
-        const updatedIndices = new Set();
-        for (let i = 0; i < hr.segments.length; i++) {
-          const seg = hr.segments[i];
-          const hasRev = Array.isArray(seg.anchors) && seg.anchors.some(a => a && a.pendingReverse === true);
-          if (!hasRev) continue;
+        // 失敗時の安全な復旧用バックアップ（復旧時は矢印の向きも元の線と一致する pendingReverse:false に戻す）
+        const backupSegments = hr.segments.map(s => ({
+          id: s.id,
+          mode: s.mode,
+          latlngs: Array.isArray(s.latlngs) ? s.latlngs.map(p => [p[0], p[1]]) : [],
+          anchors: normalizeSegmentAnchors(s.anchors, s.mode, { resetPendingReverse: true })
+        }));
 
-          const res = await Routing.resnapAndRerouteHandAnchors(seg.anchors, seg.mode, useHighways, map.getZoom());
+        // 対象セグメントに隣接する古い自動ブリッジを破棄し、対象セグメントの旧ルート座標も一旦空にする
+        const coreSegs = [];
+        const coreRevIndices = new Set();
+        hr.segments.forEach((s, idx) => {
+          const isBridge = typeof s.id === 'string' && s.id.startsWith('seg_bridge_');
+          if (isBridge && (revIndices.has(idx - 1) || revIndices.has(idx + 1))) {
+            return;
+          }
+          if (revIndices.has(idx)) {
+            coreRevIndices.add(coreSegs.length);
+            coreSegs.push({
+              id: s.id,
+              mode: s.mode,
+              latlngs: [], // 旧Uターン座標を破棄
+              anchors: (s.anchors || []).map(a => ({ ...a }))
+            });
+          } else {
+            coreSegs.push(s);
+          }
+        });
+
+        let failedReason = null;
+        for (const cIdx of coreRevIndices) {
+          const seg = coreSegs[cIdx];
+          const anchorsOnly = (seg.anchors || []).map(a => ({
+            lat: a.lat,
+            lng: a.lng,
+            heading: a.heading,
+            highway: a.highway || '',
+            snapped: Boolean(a.snapped),
+            isFiller: Boolean(a.isFiller),
+            pendingReverse: Boolean(a.pendingReverse)
+          }));
+
+          const res = await Routing.resnapAndRerouteHandAnchors(anchorsOnly, seg.mode, useHighways, map.getZoom());
           if (res && res.ok && Array.isArray(res.latlngs) && res.latlngs.length >= 2) {
             seg.latlngs = cleanPolylineCoords(res.latlngs, 1.5);
             seg.anchors = normalizeSegmentAnchors(res.anchors, seg.mode, { resetPendingReverse: true });
-            updatedIndices.add(i);
           } else {
-            if (Array.isArray(seg.anchors)) {
-              seg.anchors.forEach(a => { if (a) a.pendingReverse = false; });
-            }
-            alert((res && res.reason) || '向き反転ルートの再計算に失敗しました。');
+            failedReason = (res && res.reason) || '反対車線へのルート再接続に失敗しました。';
+            break;
           }
         }
 
-        if (updatedIndices.size > 0 && hr.segments.length > 1) {
-          const coreSegs = hr.segments.filter((s, idx) => {
-            const isBridge = typeof s.id === 'string' && s.id.startsWith('seg_bridge_');
-            if (!isBridge) return true;
-            return !updatedIndices.has(idx - 1) && !updatedIndices.has(idx + 1);
-          });
+        if (failedReason) {
+          hr.segments = backupSegments;
+          rebuildHandRouteFlattened(hr);
+          alert(failedReason);
+          continue;
+        }
+
+        if (coreSegs.length > 1) {
           const restitched = [];
           for (let k = 0; k < coreSegs.length; k++) {
             const curr = coreSegs[k];
@@ -2788,11 +2802,13 @@ window.App = (() => {
             restitched.push(curr);
           }
           hr.segments = restitched;
+        } else {
+          hr.segments = coreSegs;
         }
         rebuildHandRouteFlattened(hr);
       }
 
-      // 3. 仮線（pendingDraftStrokes）を順番に orientRawStrokeForward -> matchHandStroke -> mergeOrReplaceHandRoute で吸着・結合
+      // 2. 仮線（pendingDraftStrokes）を順番に orientRawStrokeForward -> matchHandStroke -> mergeOrReplaceHandRoute で吸着・結合
       if (pendingDraftStrokes.length > 0) {
         const draftsToProcess = [...pendingDraftStrokes];
         pendingDraftStrokes = [];
@@ -3221,7 +3237,6 @@ window.App = (() => {
       drawSubMode,
       showAnchorMarkers,
       pendingDraftStrokes,
-      pendingEraseRects,
       draftLayerGroup,
       anchorMarkerLayerGroup
     }),
